@@ -73,6 +73,7 @@ python3 -c 'import orjson' 2>/dev/null || echo "note: orjson not installed (opti
 say "2/8 installing relay code to /opt/cnb-imgre"
 install -d -m 755 /opt/cnb-imgre
 install -m 755 "$SRC_DIR/deploy/imgsanitize.py"    /opt/cnb-imgre/imgsanitize.py
+install -m 755 "$SRC_DIR/deploy/cnb-register.py"   /opt/cnb-imgre/cnb-register.py
 install -m 644 "$SRC_DIR/deploy/image_budget.py"   /opt/cnb-imgre/image_budget.py
 install -m 644 "$SRC_DIR/deploy/cnb_accounts.py"   /opt/cnb-imgre/cnb_accounts.py
 
@@ -87,8 +88,12 @@ else
   chmod 600 "$ACCOUNTS"
   echo "kept existing account registry at $ACCOUNTS"
 fi
-install -m 644 "$SRC_DIR/deploy/cnb_accounts.py" /usr/local/bin/cnb_accounts.py
-install -m 755 "$SRC_DIR/deploy/cnb-register.py" /usr/local/bin/cnb-register.py
+# The CLI must be importable/executable on its own; the services import the same
+# module from /opt/cnb-imgre through the unit's PYTHONPATH.
+install -m 755 "$SRC_DIR/deploy/cnb_accounts.py" /usr/local/bin/cnb_accounts.py
+# Upgrading from the single-account layout: that copy is no longer the one the
+# unit runs, and a stale second copy only invites editing the wrong file.
+rm -f /usr/local/bin/cnb-register.py
 install -m 644 "$SRC_DIR/deploy/systemd/cnb-register.service" /etc/systemd/system/
 # Adopt a pre-multi-account install: the old shared REG_TOKEN plus the client key
 # the workspace was started with become the `primary` account.

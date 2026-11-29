@@ -136,14 +136,16 @@ sudo ./install.sh --domain ai.example.com --email you@example.com
 ```bash
 sudo install -d /opt/cnb-imgre
 sudo install -m 755 deploy/imgsanitize.py    /opt/cnb-imgre/
+sudo install -m 755 deploy/cnb-register.py   /opt/cnb-imgre/
 sudo install -m 644 deploy/image_budget.py   /opt/cnb-imgre/
 sudo install -m 644 deploy/cnb_accounts.py   /opt/cnb-imgre/
+sudo install -m 755 deploy/cnb_accounts.py   /usr/local/bin/
 
 sudo install -d -m 700 /etc/cnb-ai/config
 printf '{\n  "version": 1,\n  "accounts": {}\n}\n' | sudo tee /etc/cnb-ai/config/accounts.json
 sudo chmod 600 /etc/cnb-ai/config/accounts.json
 
-sudo install -m 755 deploy/cnb-register.py /usr/local/bin/
+sudo install -m 755 deploy/cnb-register.py /opt/cnb-imgre/
 sudo install -m 644 deploy/systemd/cnb-imgsanitize.service deploy/systemd/cnb-register.service /etc/systemd/system/
 
 sudo install -m 644 deploy/nginx/conf.d/cnb-imgsanitize.conf \

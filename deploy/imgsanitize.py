@@ -718,14 +718,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.split('?')[0] == '/v1/chat/completions':
             return self._post_completions()
-        return self._json_error(404, 'not found')
+        # Anthropic /v1/messages and /v1/messages/count_tokens are forwarded to
+        # the account's workspace like any other path: the workspace proxy owns
+        # that protocol, and the relay only selects the account.
+        return self._forward('POST')
 
     def _forward(self, method):
         """Pass a non-completion request to the account's workspace unchanged.
 
-        `/health`, `/v1/models`, `/v1/messages` and `/usage` are cheap and carry
-        the same credential as completions, so they route by the same key rather
-        than through one shared upstream.
+        `/v1/models`, `/v1/messages`, `/v1/messages/count_tokens` and `/usage` are
+        cheap and carry the same credential as completions, so they route by the
+        same key rather than through one shared upstream. Completion bodies get
+        the admission, fingerprint and image treatment in `_post_completions`;
+        everything here is forwarded byte-exact.
         """
         routed = self._require_route()
         if routed is None:
@@ -741,7 +746,16 @@ class Handler(BaseHTTPRequestHandler):
                 length = int(self.headers.get('Content-Length', '0') or 0)
             except ValueError:
                 return self._json_error(400, 'invalid Content-Length')
-            body = self.rfile.read(length) if length > 0 else b''
+            if length < 0 or length > CONF['body_buffer_bytes']:
+                return self._json_error(413, 'request exceeds current server capacity; ' + _REDUCE,
+                                        CONF['body_buffer_bytes'])
+            if length:
+                try:
+                    body = self.rfile.read(length)
+                except (OSError, socket.timeout):
+                    return self._json_error(408, 'request body read timed out')
+                if len(body) != length:
+                    return self._json_error(400, 'incomplete request body')
         response = open_upstream(base + self.path, body, headers, method=method)
         if response is None:
             note('upstream unavailable account=%s path=%s' % (account_id, self.path))

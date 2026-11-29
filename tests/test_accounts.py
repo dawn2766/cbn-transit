@@ -249,6 +249,39 @@ class RelayRoutingTests(RegistryFileMixin):
             handler._forward('GET')
         self.assertEqual(opening.call_args.args[0], 'https://' + HOST_A + '/v1/models')
 
+    def test_anthropic_messages_posts_are_forwarded_not_rejected(self):
+        # The workspace proxy owns the Anthropic protocol; the relay's only job is
+        # to pick the right workspace. A 404 here would break every Anthropic
+        # client as soon as the relay started handling all paths.
+        self.write(doc())
+        body = json.dumps({'model': 'm', 'messages': [{'role': 'user', 'content': 'hi'}]}).encode()
+        captured = {}
+
+        def capture(url, payload, headers, method='POST'):
+            captured.update(url=url, payload=payload, headers=headers, method=method)
+            return mock.Mock(status=200)
+
+        for path in ('/v1/messages', '/v1/messages/count_tokens'):
+            with self.subTest(path=path):
+                captured.clear()
+                handler = self.handler(KEY_B, path=path, body=body)
+                with mock.patch.object(relay, 'open_upstream', side_effect=capture), \
+                        mock.patch.object(relay.Handler, '_handle_response', return_value=None):
+                    handler.do_POST()
+                self.assertEqual(captured['method'], 'POST')
+                self.assertEqual(captured['url'], 'https://' + HOST_B + path)
+                self.assertEqual(captured['payload'], body)
+                self.assertEqual(captured['headers']['Authorization'], 'Bearer ' + KEY_B)
+
+    def test_forwarding_still_requires_a_registered_key(self):
+        self.write(doc())
+        handler = self.handler('sk-not-registered', path='/v1/messages',
+                               body=b'{"model":"m"}')
+        with mock.patch.object(relay, 'open_upstream') as opening:
+            handler.do_POST()
+        self.assertEqual(handler._send.call_args.args[0], 401)
+        opening.assert_not_called()
+
     def test_broken_registry_fails_closed(self):
         # A corrupt file must never fall back to "some other account": with no
         # routing table, no key is known and nothing is forwarded.
