@@ -138,7 +138,7 @@ printf 'RESULT=%s\\n' "$result"
                 self.assertIn('RESULT=%s' % expected, output)
 
     def test_probe_requires_http_200_and_valid_json_status(self):
-        probe = function('probe_url', '# api_call')
+        probe = function('probe_url', '# probe_relay')
         for body, code, expected in [('{"status": "ok"}', 200, 0),
                                       ('{"status":"ok"}', 503, 1),
                                       ('<html>"status":"ok"</html>', 200, 1),
@@ -150,6 +150,21 @@ PYTHON="$AUDIT_PYTHON"
 curl() { printf '%s\\n%s' '手工BODY' '手工CODE'; }
 '''.replace('手工BODY', body).replace('手工CODE', str(code)) + probe + '''
 probe_url https://synthetic.invalid; result=$?
+printf 'RESULT=%s\\n' "$result"
+''')
+                self.assertIn('RESULT=%s' % expected, output)
+
+    def test_relay_probe_accepts_the_bare_ok_healthz(self):
+        # The relay's /healthz answers the literal body `ok`, not JSON: it must
+        # still count as healthy, and only the status code decides.
+        probe = function('probe_relay', '# api_call')
+        for code, expected in ((200, 0), (503, 1), ('', 1)):
+            with self.subTest(code=code):
+                output = self.bash('''
+PROBE_TIMEOUT=1
+curl() { printf '%s' '手工CODE'; }
+'''.replace('手工CODE', str(code)) + probe + '''
+probe_relay https://synthetic.invalid/healthz; result=$?
 printf 'RESULT=%s\\n' "$result"
 ''')
                 self.assertIn('RESULT=%s' % expected, output)

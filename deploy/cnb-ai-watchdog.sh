@@ -102,6 +102,19 @@ sys.exit(0 if isinstance(doc, dict) and doc.get("status") == "ok" else 1)
 '
 }
 
+# probe_relay: 0 = relay alive, 1 = not. The relay's own /healthz is bare `ok`
+# (it deliberately leaks no repo identity), so only the status code is checked
+# here; per-account upstream health is judged by probe_url.
+probe_relay() {
+  local raw code
+  raw=$(curl -s --max-time "$PROBE_TIMEOUT" -o /dev/null -w '%{http_code}' "$1" 2>/dev/null) || true
+  case "$raw" in
+    2[0-9][0-9]) PROBE_CODE="$raw"; return 0 ;;
+    '') PROBE_CODE="000"; return 1 ;;
+    *) PROBE_CODE="$raw"; return 1 ;;
+  esac
+}
+
 # api_call <method> <url> [json_body] [timeout]: CNB OpenAPI request with the
 # account's personal token. Sets API_CODE and API_BODY.
 api_call() {
@@ -406,8 +419,8 @@ if ! flock -n 9; then
   exit 0
 fi
 
-if ! probe_url "$FIXED"; then
-  log "UNHEALTHY: fixed domain http=$PROBE_CODE body=$(oneline "$PROBE_BODY" 160) (per-account recovery still runs)"
+if ! probe_relay "$FIXED"; then
+  log "UNHEALTHY: relay http=$PROBE_CODE at $FIXED (per-account recovery still runs)"
 fi
 
 # The fixed domain is the public entry point; its host also gives /ops/register.
