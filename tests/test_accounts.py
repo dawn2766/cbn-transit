@@ -110,9 +110,21 @@ class AccountRegistryTests(unittest.TestCase):
         with self.assertRaises(cnb_accounts.RegistryError):
             cnb_accounts.validate(document)
 
+    def test_an_empty_registry_is_the_valid_bootstrap_state(self):
+        # install.sh seeds {"version":1,"accounts":{}}; the first put-account must
+        # be able to add an account to it, and every reader fails closed meanwhile.
+        cnb_accounts.validate({'version': 1, 'accounts': {}})
+        cnb_accounts.dump(self.path, {'version': 1, 'accounts': {}})
+        key_file = Path(self.tmp.name) / 'key'
+        key_file.write_text(KEY_A, encoding='utf-8')
+        cnb_accounts.main(['--path', self.path, 'put-account', '--id', 'alpha',
+                           '--key-file', str(key_file), '--repo', 'org/alpha'])
+        self.assertEqual(sorted(cnb_accounts.load(self.path)['accounts']), ['alpha'])
+
     def test_malformed_documents_are_rejected(self):
         cases = {
-            'no accounts': {'version': 1, 'accounts': {}},
+            'missing accounts': {'version': 1},
+            'accounts not a dict': {'version': 1, 'accounts': []},
             'wrong version': {'version': 2, 'accounts': doc()['accounts']},
             'bad key digest': {'version': 1, 'accounts': {
                 'a': dict(doc()['accounts']['alpha'], key_sha256='not-a-digest')}},

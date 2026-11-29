@@ -103,14 +103,20 @@ def account_doc(account_id, key=None, key_sha256=None, reg_token='', upstream=''
 
 
 def validate(doc):
-    """Validate a whole document and return it unchanged."""
+    """Validate a whole document and return it unchanged.
+
+    An empty ``accounts`` map is valid: it is the bootstrap state, and every
+    component fails closed on it (the relay rejects all keys, the watchdog
+    reports that there is nothing to watch). That is preferable to refusing to
+    write the first account into a freshly installed registry.
+    """
     if not isinstance(doc, dict):
         raise RegistryError('registry root must be an object')
     if doc.get('version') != VERSION:
         raise RegistryError('registry version must be %d, got %r' % (VERSION, doc.get('version')))
     accounts = doc.get('accounts')
-    if not isinstance(accounts, dict) or not accounts:
-        raise RegistryError('registry must carry at least one account')
+    if not isinstance(accounts, dict):
+        raise RegistryError('registry must carry an "accounts" object')
     seen_token = {}
     for account_id, entry in accounts.items():
         _account_id(account_id, 'registry')
