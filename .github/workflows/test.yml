@@ -22,7 +22,16 @@ jobs:
         run: python -B -m unittest discover -s tests -p 'test_*.py' -v
 
       - name: Compile Python entry points
-        run: python -m py_compile deploy/cnb-register.py deploy/imgsanitize.py deploy/image_budget.py
+        run: python -m py_compile deploy/cnb-register.py deploy/imgsanitize.py deploy/image_budget.py deploy/cnb_accounts.py
 
       - name: Syntax-check shell scripts
         run: bash -n deploy/cnb-ai-watchdog.sh install.sh smoke-test.sh
+
+      # A client key and a registration token must never be committed: the
+      # registry keeps only a digest, and the secrets live on the relay host.
+      - name: No committed credentials
+        run: |
+          if git grep -nE 'sk-[0-9a-f]{16,}|REG_TOKEN:\s*[A-Za-z0-9]|"key_sha256":\s*"[0-9a-f]{64}"' -- .; then
+            echo '::error::a credential or a live registry entry is committed'; exit 1
+          fi
+          echo clean

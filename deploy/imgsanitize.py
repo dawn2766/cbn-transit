@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""CNB relay with shared request-memory admission and a gateway wire budget.
+"""CNB multi-account relay with shared request-memory admission and a gateway wire budget.
+
+One fixed domain serves several CNB accounts. The client's Bearer key selects the
+account (see cnb_accounts.py); that account's workspace is the upstream, and the
+key is forwarded unchanged so each workspace stays the authority on its own key.
+An unknown key is refused here, before any upstream is contacted.
 
 Reuse upload admission for bounded JSON/image processing. Image targets are
 planned before decoding; a single codec pass precedes oldest-first omission.
@@ -33,6 +38,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cnb_accounts
 from image_budget import (GATEWAY_BODY_BYTES, WIRE_MARGIN_BYTES, RequestImageLimit,
                           dump as _dump, reduce_images, wire_size)
 
@@ -47,7 +53,7 @@ def _positive_int_env(name, default):
 
 
 CONF = {
-    'upstream_conf': '/etc/nginx/conf.d/cnb-ai-upstream.conf',
+    'accounts': os.environ.get('CNB_ACCOUNTS_FILE', cnb_accounts.DEFAULT_PATH),
     'listen_host': '127.0.0.1',
     'listen_port': 9004,
     'body_buffer_bytes': _positive_int_env('CNB_RELAY_BODY_BUFFER_BYTES', 512 * 1024 * 1024),
@@ -81,6 +87,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _opener = urllib.request.build_opener(_NoRedirect)
+
 
 
 class BodyBufferBusy(Exception):
@@ -165,13 +172,61 @@ def note(message):
     print(message, file=sys.stderr, flush=True)
 
 
-def upstream_base():
-    try:
-        with open(CONF['upstream_conf'], encoding='utf-8') as f:
-            match = re.search(r'default\s+([A-Za-z0-9._:\-]+);', f.read())
-        return 'https://' + match.group(1) if match else None
-    except OSError:
+# ---------------------------------------------------------------------------
+# Account routing
+#
+# The registry is read once per request only when its (mtime, size) changed, so a
+# steady workload pays a stat() rather than a JSON parse. A corrupt or missing
+# registry is retried on the next request instead of being cached, and it fails
+# closed: no account means no upstream, never a fallback to another account.
+# ---------------------------------------------------------------------------
+_registry_lock = threading.Lock()
+_registry = {'stamp': False, 'doc': None, 'by_key': {}}
+
+
+def registry():
+    """Current validated registry snapshot, or None when it cannot be used."""
+    stamp = cnb_accounts.load_stamp(CONF['accounts'])
+    with _registry_lock:
+        if stamp == _registry['stamp']:
+            return _registry['doc']
+        try:
+            doc = cnb_accounts.load(CONF['accounts'])
+        except cnb_accounts.RegistryError as exc:
+            note('accounts unusable: %s' % exc)
+            _registry.update(stamp=stamp, doc=None, by_key={})
+            return None
+        _registry.update(stamp=stamp, doc=doc, by_key=cnb_accounts.index_by_key(doc))
+        note('accounts loaded: %d account(s): %s'
+             % (len(doc['accounts']), ','.join(sorted(doc['accounts']))))
+        return doc
+
+
+def bearer_token(header):
+    """The credential part of an Authorization header (or an Anthropic x-api-key)."""
+    if not header:
+        return ''
+    parts = header.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == 'bearer':
+        return parts[1].strip()
+    return header.strip() if len(parts) == 1 else ''
+
+
+def resolve_account(key):
+    """(account_id, entry) for a client key, or None when the key is unknown."""
+    if not key:
         return None
+    if registry() is None:
+        return None
+    with _registry_lock:
+        account_id = _registry['by_key'].get(cnb_accounts.key_digest(key))
+        return (account_id, _registry['doc']['accounts'][account_id]) if account_id else None
+
+
+def upstream_base(entry):
+    """https://<workspace subdomain> for one account, or None when unregistered."""
+    host = (entry or {}).get('upstream')
+    return 'https://' + host if host else None
 
 
 def _valid_limit(value):
@@ -581,8 +636,8 @@ class _PooledResponse:
         return False
 
 
-def open_upstream(url, body, headers):
-    """POST url over a pooled upstream connection.
+def open_upstream(url, body, headers, method='POST'):
+    """Send one request over a pooled upstream connection.
 
     Returns a response-like object (status/headers/read/read1/close), or None on
     a transport failure. A reused socket the peer already closed fails before
@@ -596,7 +651,7 @@ def open_upstream(url, body, headers):
         if conn is None:
             conn = _new_connection(*key)
         try:
-            conn.request('POST', target, body=body, headers=headers)
+            conn.request(method, target, body=body, headers=headers)
             raw = conn.getresponse()
         except (OSError, HTTPException):
             _close_quietly(conn)
@@ -611,7 +666,7 @@ def open_upstream(url, body, headers):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
-    server_version = 'cnb-relay/6'
+    server_version = 'cnb-relay/7'
 
     def setup(self):
         super().setup()
@@ -620,17 +675,78 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def _route(self):
+        """(account_id, base) for this request's credential, or None on an unknown key.
+
+        The key picks the account; an unknown key is refused here so no request
+        ever reaches a workspace that does not own it. `base` is empty when the
+        account has no registered workspace yet; callers answer that separately,
+        because it is a retryable availability problem, not a bad key.
+        """
+        routed = resolve_account(bearer_token(self.headers.get('Authorization', ''))
+                                 or bearer_token(self.headers.get('x-api-key', '')))
+        if routed is None:
+            return None
+        account_id, account = routed
+        return account_id, upstream_base(account)
+
+    def _require_route(self):
+        """(account_id, base) or None after answering the error itself."""
+        routed = self._route()
+        if routed is None:
+            self._invalid_key()
+            return None
+        account_id, base = routed
+        if not base:
+            note('account %r has no registered workspace' % account_id)
+            self._unavailable('account %r has no registered workspace; retry shortly' % account_id)
+            return None
+        return routed
+
     def do_GET(self):
         if self.path.split('?')[0] == '/healthz':
             return self._send(200, b'ok', 'text/plain')
-        return self._json_error(404, 'not found')
+        return self._forward('GET')
 
     def do_HEAD(self):
         # Health checkers and load balancers probe with HEAD; answer it instead
         # of letting BaseHTTPRequestHandler return 501 to every one of them.
         if self.path.split('?')[0] == '/healthz':
             return self._send(200, b'', 'text/plain')
+        return self._forward('HEAD')
+
+    def do_POST(self):
+        if self.path.split('?')[0] == '/v1/chat/completions':
+            return self._post_completions()
         return self._json_error(404, 'not found')
+
+    def _forward(self, method):
+        """Pass a non-completion request to the account's workspace unchanged.
+
+        `/health`, `/v1/models`, `/v1/messages` and `/usage` are cheap and carry
+        the same credential as completions, so they route by the same key rather
+        than through one shared upstream.
+        """
+        routed = self._require_route()
+        if routed is None:
+            return
+        account_id, base = routed
+        headers = {key: self.headers[key] for key in
+                   ('Authorization', 'Content-Type', 'Accept', 'User-Agent',
+                    'x-api-key', 'anthropic-version', 'anthropic-beta')
+                   if self.headers.get(key)}
+        body = b''
+        if method == 'POST':
+            try:
+                length = int(self.headers.get('Content-Length', '0') or 0)
+            except ValueError:
+                return self._json_error(400, 'invalid Content-Length')
+            body = self.rfile.read(length) if length > 0 else b''
+        response = open_upstream(base + self.path, body, headers, method=method)
+        if response is None:
+            note('upstream unavailable account=%s path=%s' % (account_id, self.path))
+            return self._unavailable()
+        return self._handle_response(response, base, account_id)
 
     def _read_chunked(self, limit, reservation):
         # BytesIO.getvalue() shares its immutable storage on supported CPython;
@@ -670,10 +786,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('invalid chunk terminator')
                 size += length
 
-    def do_POST(self):
+    def _post_completions(self):
         self.close_connection = True
-        if self.path.split('?')[0] != '/v1/chat/completions':
-            return self._json_error(404, 'not found')
         if self.headers.get('Content-Encoding', 'identity').lower() != 'identity':
             return self._json_error(415, 'compressed request bodies are not supported')
         transfer = self.headers.get('Transfer-Encoding', '').lower()
@@ -688,10 +802,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json_error(400, 'invalid Content-Length')
         if not transfer and length <= 0:
             return self._json_error(400, 'empty body')
-        base = upstream_base()
-        if not base:
-            return self._unavailable()
+        # Route before reading the body: an unknown key costs no upload admission
+        # and no JSON work, and it can never reach another account's workspace.
+        routed = self._require_route()
+        if routed is None:
+            return
+        account_id, base = routed
         limit = min(body_limit(base), CONF['body_buffer_bytes'])
+
         if not transfer and length > limit:
             return self._json_error(413, 'request exceeds current server capacity; ' + _REDUCE, limit)
         reserve_size = length if not transfer else 1
@@ -730,7 +848,7 @@ class Handler(BaseHTTPRequestHandler):
                 status, payload = outcome
                 return self._send(status, payload, 'application/json',
                                   {'Retry-After': '2'} if status == 503 else None)
-            return self._handle_response(outcome, base)
+            return self._handle_response(outcome, base, account_id)
         finally:
             body = None
             if reservation is not None:
@@ -779,16 +897,16 @@ class Handler(BaseHTTPRequestHandler):
                 return open_upstream(base + self.path, repaired, headers)
         return status, payload
 
-    def _handle_response(self, resp, base):
+    def _handle_response(self, resp, base, account_id=''):
         if 300 <= resp.status < 400:
             resp.close()
-            note('workspace redirect -> 503')
+            note('workspace redirect -> 503 account=%s' % (account_id or '-'))
             return self._unavailable()
         if resp.status == 401:
             payload = resp.read(65536)
             resp.close()
             if is_stale_auth(payload) and not upstream_alive(base):
-                note('recycle auth error -> 503')
+                note('recycle auth error -> 503 account=%s' % (account_id or '-'))
                 return self._unavailable()
             return self._send(401, payload, 'application/json')
         return self._relay(resp)
@@ -847,9 +965,16 @@ class Handler(BaseHTTPRequestHandler):
             'message': 'relay request buffers are busy; retry shortly',
             'type': 'relay_busy'}}), 'application/json', {'Retry-After': '2'})
 
-    def _unavailable(self):
+    def _invalid_key(self):
+        # Same shape and wording as the workspace proxy's own refusal, so a client
+        # cannot tell which layer rejected an unknown key.
+        return self._send(401, _dump({'error': {
+            'message': 'invalid api key', 'type': 'auth_error'}}), 'application/json',
+            {'Cache-Control': 'no-store'})
+
+    def _unavailable(self, message='upstream workspace unavailable; retry shortly'):
         return self._send(503, _dump({'error': {
-            'message': 'upstream workspace unavailable; retry shortly',
+            'message': message,
             'type': 'upstream_unavailable'}}), 'application/json',
             {'Retry-After': '10', 'Cache-Control': 'no-store'})
 
@@ -881,6 +1006,13 @@ class Server(ThreadingHTTPServer):
 
 
 def serve():
+    doc = registry()
+    if doc is None:
+        # Not fatal: a workspace can register while the relay runs, and the
+        # registry is re-read as soon as its file appears or changes.
+        note('cnb relay starting without a usable account registry (%s)' % CONF['accounts'])
+    elif not any(entry['upstream'] for entry in doc['accounts'].values()):
+        note('cnb relay starting; no account has a registered workspace yet')
     server = Server((CONF['listen_host'], CONF['listen_port']), Handler)
     stopping = threading.Event()
 

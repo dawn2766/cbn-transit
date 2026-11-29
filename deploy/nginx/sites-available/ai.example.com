@@ -1,13 +1,15 @@
 # /etc/nginx/sites-available/ai.example.com
 #
-# Public entry point of the relay. Replace every `ai.example.com` with your own
-# fixed domain, then symlink into sites-enabled/ and run `nginx -t`.
+# Public entry point of the multi-account relay. Replace every `ai.example.com`
+# with your own fixed domain, then symlink into sites-enabled/ and run `nginx -t`.
 #
-# Request path (POST /v1/chat/completions):
-#   client -> nginx :443 -> cnb_imgsanitize (127.0.0.1:9004, imgsanitize.py)
-#          -> https://$cnb_ai_upstream/v1/chat/completions (CNB workspace proxy)
-# Everything else (/health, /v1/models, /v1/messages, ...) goes straight to the
-# workspace proxy via the same map variable.
+# Every authenticated API path is decided by the client's key inside the relay
+# (imgsanitize.py), which picks that key's account and forwards to that account's
+# workspace. nginx therefore has no upstream map to switch: registration writes
+# /etc/cnb-ai/accounts.json and the relay picks it up on the next request.
+#
+#   client -> nginx :443 -> cnb_imgsanitize (127.0.0.1:9004)
+#          -> https://<that account's workspace>/<path>
 #
 # Registration path (workspace -> relay):
 #   POST /ops/register -> 127.0.0.1:9003 (cnb-register.py) : X-Reg-Token
@@ -40,12 +42,6 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/ai.example.com/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
 
-    # proxy_pass uses a VARIABLE ($cnb_ai_upstream), so nginx resolves the
-    # upstream at request time and requires an explicit resolver.
-    resolver 223.5.5.5 119.29.29.29 8.8.8.8 valid=10s ipv6=off;
-    # A dead CNB subdomain can hang DNS resolution; fail fast instead.
-    resolver_timeout 2s;
-
     # workspace -> relay self-registration (internet-facing by necessity), so
     # throttle token guessing instead of pinning a client IP.
     location = /ops/register {
@@ -54,25 +50,27 @@ server {
         proxy_pass http://127.0.0.1:9003/register;
     }
 
-    # Completion requests go through the request relay so that:
-    #   * inline images are reduced to fit the CNB gateway's 10 MiB body limit,
-    #   * the two client prompt fingerprints refused with 400/11128 are
-    #     neutralised in system/developer/assistant text,
-    #   * a 400/11133 tool-pairing rejection gets exactly one repaired retry.
-    # The relay forwards to the same $cnb_ai_upstream after admission.
+    # Every API path goes through the relay so that the client key can select the
+    # account:
+    #   * /v1/chat/completions additionally gets the 10 MiB image budget, the two
+    #     client prompt fingerprints neutralised in system/developer/assistant
+    #     text, and one repaired retry after a 400/11133 tool-pairing rejection,
+    #   * /v1/models, /v1/messages and friends are forwarded byte-exact to the
+    #     workspace that owns the key.
     #
     # Never retry the POST from here (no `error_page ... @chat_direct`): a named
     # location keeps method and buffered body, and the first upstream may already
     # have accepted the completion. Only transport failures become a 503. The
-    # relay's own bounded JSON errors (413/503 + Retry-After) must reach the
+    # relay's own bounded JSON errors (401/413/503 + Retry-After) must reach the
     # client unchanged, so only 502/504 are intercepted.
-    location = /v1/chat/completions {
+    location / {
         proxy_pass http://cnb_imgsanitize;
         proxy_http_version 1.1;
         proxy_set_header Connection '';
         proxy_set_header Host $host;
         proxy_set_header Content-Type $content_type;
         proxy_set_header Authorization $http_authorization;
+        proxy_set_header x-api-key $http_x_api_key;
         proxy_set_header Accept $http_accept;
         proxy_set_header User-Agent $http_user_agent;
         # No buffering: responses are SSE streams.
@@ -80,45 +78,23 @@ server {
         proxy_cache off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
+        # The relay owns upstream connect (3s is too tight for a cold TLS
+        # handshake to a freshly started workspace); it fails fast itself.
         proxy_connect_timeout 3s;
         proxy_next_upstream off;
         proxy_intercept_errors on;
         error_page 502 504 =503 @upstream_unavailable;
     }
 
-    # CNB force-recycles the workspace on a fixed lifetime (measured 2026-11-15:
-    # alternating 12 h / 18 h).  A dying subdomain answers 302 to the cnb.cool
+    # CNB force-recycles workspaces on a fixed lifetime (measured 2026-11-15:
+    # alternating 12 h / 18 h). A dying subdomain answers 302 to the cnb.cool
     # error page; mid-recycle it answers 401 "invalid api key", which clients
-    # treat as fatal.  Intercept redirects + gateway failures here and return a
-    # retryable JSON 503 so clients back off while the watchdog re-registers.
-    # The /v1/chat/completions path gets the same translation one layer earlier
-    # in imgsanitize.py (it can tell a recycle 401 from a wrong key).
+    # treat as fatal. The relay already translates those per account; this named
+    # location is the last resort for a relay-level transport failure.
     location @upstream_unavailable {
         default_type application/json;
         add_header Retry-After 30 always;
         add_header Cache-Control "no-store" always;
         return 503 '{"error":{"message":"upstream workspace unavailable; retry shortly","type":"upstream_unavailable"}}';
-    }
-
-    # Everything else: straight to the current workspace port proxy.
-    location / {
-        proxy_pass https://$cnb_ai_upstream;
-        proxy_http_version 1.1;
-        proxy_ssl_server_name on;
-        proxy_ssl_name $cnb_ai_upstream;
-        proxy_set_header Host $cnb_ai_upstream;
-        proxy_set_header Connection '';
-        proxy_buffering off;
-        proxy_cache off;
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-        # Fail fast on a dead upstream, then hand the failure to error_page
-        # instead of returning nginx's default HTML error page.
-        proxy_connect_timeout 5s;
-        proxy_intercept_errors on;
-        # 503 is deliberately absent: the workspace proxy answers 503
-        # ("server_busy" + Retry-After) for its own admission pressure, and that
-        # body must survive instead of being replaced by a generic message.
-        error_page 301 302 303 307 308 502 504 =503 @upstream_unavailable;
     }
 }

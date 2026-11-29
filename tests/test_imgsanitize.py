@@ -24,6 +24,7 @@ from pathlib import Path
 import random
 import socket
 import sys
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -87,6 +88,84 @@ def reset_relay_state():
     relay._capability.update(base=None, limit=relay.CONF['body_buffer_bytes'], retry_at=0.0)
     relay._live.update(base=None, at=0.0, ok=False)
     relay._pool.clear()
+    relay._registry.update(stamp=False, doc=None, by_key={})
+
+
+# The client key every routing test sends; it must exist in the registry.
+TEST_KEY = 'sk-offline-test-client-key'
+SECOND_KEY = 'sk-offline-test-second-key'
+
+
+class AccountRegistry:
+    """A temporary multi-account registry used to drive routing in-process.
+
+    Tests never depend on a live accounts.json: the file is synthesized here and
+    the relay's cached snapshot is invalidated, so every test starts from a known
+    routing table (or from none, to prove keys fail closed).
+
+    `forward_to` replaces the transport target: the registry keeps realistic CNB
+    host names while a test points the actual connection at a local fake
+    workspace (usually http://127.0.0.1:<port>).
+    """
+
+    def __init__(self, accounts=None, forward_to=None):
+        self.accounts = accounts
+        self.forward_to = forward_to
+
+    def __enter__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        path = Path(self.tmp.name) / 'accounts.json'
+        if self.accounts is not None:
+            path.write_text(json.dumps({'version': 1, 'accounts': self.accounts}),
+                            encoding='utf-8')
+        self._patches = [mock.patch.dict(relay.CONF, {'accounts': str(path)})]
+        if self.forward_to is not None:
+            self._patches.append(
+                mock.patch.object(relay, 'upstream_base', return_value=self.forward_to))
+        for patch_ in self._patches:
+            patch_.start()
+        # Only the routing snapshot: unrelated admission state may already be
+        # patched by the enclosing test, and rebuilding it here would silently
+        # replace that patch.
+        relay._registry.update(stamp=False, doc=None, by_key={})
+        return self
+
+    def __exit__(self, *exc):
+        for patch_ in reversed(self._patches):
+            patch_.stop()
+        self.tmp.cleanup()
+        relay._registry.update(stamp=False, doc=None, by_key={})
+        return False
+
+
+def account(key=None, upstream='https://workspace', **kw):
+    """One registry entry. `key_sha256` is derived unless given.
+
+    `upstream` may be a full base URL; only its host is stored, matching what
+    cnb-register.py writes (a CNB workspace port-proxy host).
+    """
+    import cnb_accounts
+    host = upstream.replace('https://', '').replace('http://', '')
+    entry = {'key_sha256': cnb_accounts.key_digest(key or TEST_KEY),
+             'reg_token': 'r' * 32, 'upstream': '', 'port': 9001, 'repo': '',
+             'cnb_token': ''}
+    entry.update(upstream=host, **kw)
+    return entry
+
+
+def routed(*entries):
+    """Registry context with entries keyed by account id."""
+    return AccountRegistry(entries) if entries else AccountRegistry({})
+
+
+def registry_upstream(base, key=None):
+    """A registry context whose test account owns `key` and forwards to `base`.
+
+    The account table stays realistic (a CNB workspace host); the transport
+    target is redirected to `base` so a test can use a local fake workspace.
+    """
+    return AccountRegistry({'primary': account(key, upstream='synthetic-9001.cnb.run')},
+                           forward_to=base)
 
 
 class RelayStateMixin:
@@ -382,10 +461,13 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
 
 
 class BodyBufferTests(RelayStateMixin, unittest.TestCase):
-    def handler(self, body=b'{}', length=None, transfer_encoding=None):
+    def handler(self, body=b'{}', length=None, transfer_encoding=None,
+                authorization=None):
         handler = relay.Handler.__new__(relay.Handler)
         handler.path = '/v1/chat/completions'
-        values = {'Content-Length': str(len(body) if length is None else length)}
+        handler.command = 'POST'
+        values = {'Content-Length': str(len(body) if length is None else length),
+                  'Authorization': 'Bearer %s' % (authorization or TEST_KEY)}
         if transfer_encoding:
             values['Transfer-Encoding'] = transfer_encoding
         handler.headers = values
@@ -400,7 +482,7 @@ class BodyBufferTests(RelayStateMixin, unittest.TestCase):
             with self.subTest(raw_budget=raw_budget), \
                  mock.patch.object(relay, '_body_buffers', buffers), \
                  mock.patch.dict(relay.CONF, {'body_buffer_bytes': raw_budget}), \
-                 mock.patch.object(relay, 'upstream_base', return_value='https://workspace'), \
+                 registry_upstream('https://workspace'), \
                  mock.patch.object(relay, 'body_limit', return_value=upstream_cap):
                 handler = self.handler(body=b'x' * length)
                 handler.do_POST()
@@ -414,7 +496,7 @@ class BodyBufferTests(RelayStateMixin, unittest.TestCase):
         buffers = relay._BodyBuffers()
         with (mock.patch.object(relay, '_body_buffers', buffers),
               mock.patch.dict(relay.CONF, {'body_buffer_bytes': 8}),
-              mock.patch.object(relay, 'upstream_base', return_value='https://workspace'),
+              registry_upstream('https://workspace'),
               mock.patch.object(relay, 'body_limit', return_value=64)):
             held = buffers.reserve(8)
             handler = self.handler(b'{}')
@@ -431,7 +513,7 @@ class BodyBufferTests(RelayStateMixin, unittest.TestCase):
         buffers = relay._BodyBuffers()
         with (mock.patch.object(relay, '_body_buffers', buffers),
               mock.patch.dict(relay.CONF, {'body_buffer_bytes': 32}),
-              mock.patch.object(relay, 'upstream_base', return_value='https://workspace'),
+              registry_upstream('https://workspace'),
               mock.patch.object(relay, 'body_limit', return_value=32)):
             handler = self.handler(body=b'ab', length=3)
             handler.do_POST()
@@ -452,7 +534,7 @@ class BodyBufferTests(RelayStateMixin, unittest.TestCase):
         fake_response = response(200)
         with (mock.patch.object(relay, '_body_buffers', buffers),
               mock.patch.dict(relay.CONF, {'body_buffer_bytes': 32}),
-              mock.patch.object(relay, 'upstream_base', return_value='https://workspace'),
+              registry_upstream('https://workspace'),
               mock.patch.object(relay, 'body_limit', return_value=32),
               mock.patch.object(relay.Handler, '_prepare_response', return_value=fake_response),
               mock.patch.object(relay.Handler, '_handle_response') as handling):
@@ -460,7 +542,7 @@ class BodyBufferTests(RelayStateMixin, unittest.TestCase):
             handler.do_POST()
             self.assertEqual(handler.rfile.read.call_count, 1)
             self.assertEqual(buffers.used, 0)
-            handling.assert_called_once_with(fake_response, 'https://workspace')
+            handling.assert_called_once_with(fake_response, 'https://workspace', 'primary')
 
     def test_repair_exception_releases_reservation_and_gate(self):
         buffers = relay._BodyBuffers()
@@ -468,7 +550,7 @@ class BodyBufferTests(RelayStateMixin, unittest.TestCase):
         first = response(400, b'{"code":11133}')
         with (mock.patch.object(relay, '_body_buffers', buffers),
               mock.patch.dict(relay.CONF, {'body_buffer_bytes': len(body) * 4}),
-              mock.patch.object(relay, 'upstream_base', return_value='https://workspace'),
+              registry_upstream('https://workspace'),
               mock.patch.object(relay, 'body_limit', return_value=len(body) * 4),
               mock.patch.object(relay, 'open_upstream', return_value=first),
               mock.patch.object(relay, 'repaired_body', side_effect=RuntimeError('synthetic failure'))):
@@ -500,13 +582,15 @@ class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
     def open_post(self, body):
         conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
         conn.request('POST', '/v1/chat/completions', body=body,
-                     headers={'Content-Type': 'application/json'})
+                     headers={'Content-Type': 'application/json',
+                              'Authorization': 'Bearer %s' % TEST_KEY})
         return conn, conn.getresponse()
 
     def post(self, body, headers=None):
         conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
         conn.request('POST', '/v1/chat/completions', body=body,
-                     headers={'Content-Type': 'application/json', **(headers or {})})
+                     headers={'Content-Type': 'application/json',
+                              'Authorization': 'Bearer %s' % TEST_KEY, **(headers or {})})
         resp = conn.getresponse()
         status, response_headers, payload = resp.status, dict(resp.getheaders()), resp.read()
         conn.close()
@@ -516,6 +600,7 @@ class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
         conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
         conn.putrequest('POST', '/v1/chat/completions')
         conn.putheader('Content-Type', 'application/octet-stream')
+        conn.putheader('Authorization', 'Bearer %s' % TEST_KEY)
         conn.putheader('Transfer-Encoding', 'chunked')
         conn.endheaders()
         for chunk in chunks:
@@ -577,7 +662,7 @@ class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
             return conn
 
         try:
-            with (mock.patch.object(relay, 'upstream_base', return_value=base),
+            with (registry_upstream(base),
                   mock.patch.object(relay, 'body_limit', return_value=1024),
                   mock.patch.object(relay, '_pool', pool),
                   mock.patch.object(relay, '_new_connection', side_effect=new_connection),
@@ -631,7 +716,7 @@ class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
         base = 'http://127.0.0.1:%d' % upstream.server_port
         raw = b'chunk-one\x00chunk-two'
         try:
-            with (mock.patch.object(relay, 'upstream_base', return_value=base),
+            with (registry_upstream(base),
                   mock.patch.object(relay, 'body_limit', return_value=128),
                   mock.patch.dict(relay.CONF, {'body_buffer_bytes': 128})):
                 status, _, payload = self.chunked_post([b'chunk-one', b'\x00chunk-two'])
@@ -664,7 +749,7 @@ class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
         thread.start()
         base = 'http://127.0.0.1:%d' % upstream.server_port
         try:
-            with (mock.patch.object(relay, 'upstream_base', return_value=base),
+            with (registry_upstream(base),
                   mock.patch.object(relay, 'body_limit', return_value=8),
                   mock.patch.dict(relay.CONF, {'body_buffer_bytes': 8})):
                 status, _, payload = self.chunked_post([b'123456', b'789'])
@@ -679,7 +764,7 @@ class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
 
     def test_wrong_key_remains_401_while_recycle_401_and_redirect_become_503(self):
         wrong_key = response(401, b'{"error":{"message":"invalid api key","type":"auth_error"}}')
-        with (mock.patch.object(relay, 'upstream_base', return_value='https://workspace'),
+        with (registry_upstream('https://workspace'),
               mock.patch.object(relay, 'body_limit', return_value=1024),
               mock.patch.object(relay, 'open_upstream', return_value=wrong_key) as opening,
               mock.patch.object(relay, 'upstream_alive', return_value=True)):
@@ -689,7 +774,7 @@ class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
 
         for status_code, alive in ((401, False), (302, False)):
             with self.subTest(status=status_code), \
-                 mock.patch.object(relay, 'upstream_base', return_value='https://workspace'), \
+                 registry_upstream('https://workspace'), \
                  mock.patch.object(relay, 'body_limit', return_value=1024), \
                  mock.patch.object(relay, 'open_upstream', return_value=response(
                      status_code, b'{"error":{"message":"invalid api key","type":"auth_error"}}')) as opening, \
@@ -702,7 +787,7 @@ class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
     def test_upstream_5xx_and_transport_failure_are_never_replayed(self):
         upstream = response(502, b'{"error":{"message":"upstream failed"}}',
                             {'Content-Type': 'application/json'})
-        with (mock.patch.object(relay, 'upstream_base', return_value='https://workspace'),
+        with (registry_upstream('https://workspace'),
               mock.patch.object(relay, 'body_limit', return_value=1024),
               mock.patch.object(relay, 'open_upstream', return_value=upstream) as opening):
             status, _, payload = self.post(b'{}')
@@ -710,7 +795,7 @@ class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
             self.assertIn(b'upstream failed', payload)
             self.assertEqual(opening.call_count, 1)
 
-        with (mock.patch.object(relay, 'upstream_base', return_value='https://workspace'),
+        with (registry_upstream('https://workspace'),
               mock.patch.object(relay, 'body_limit', return_value=1024),
               mock.patch.object(relay, 'open_upstream', return_value=None) as opening):
             status, _, payload = self.post(b'{}')

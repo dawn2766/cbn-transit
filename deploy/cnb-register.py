@@ -1,31 +1,36 @@
 #!/usr/bin/env python3
-"""Receive workspace registrations; validate a live candidate before switching nginx.
+"""Receive workspace registrations for every account and publish them atomically.
 
-The service is passive: start.sh / watchdog POST /register with X-Reg-Token.
-It listens on loopback; nginx exposes /ops/register. See docs/DEPLOYMENT.md.
+Each account owns one registration token. A POST /register with X-Reg-Token is
+attributed to the account whose token matches; the reported workspace is
+health-checked directly, and only then written into the account registry
+(``/etc/cnb-ai/accounts.json``). The relay watches that file, so switching an
+account's upstream needs no nginx reload and no relay restart.
+
+The service is passive: deploy/start.sh and the watchdog POST /register. It
+listens on loopback and nginx exposes /ops/register. See docs/DEPLOYMENT.md.
 """
-import hmac
 import json
 import os
 import re
 import socket
-import subprocess
-import tempfile
+import sys
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-CONF = os.environ.get('UPSTREAM_CONF', '/etc/nginx/conf.d/cnb-ai-upstream.conf')
-ENV_FILE = os.environ.get('REGISTER_ENV_FILE', '/root/.cnb/register.env')
-LISTEN_PORT = int(os.environ.get('REGISTER_PORT', '9003'))
-UPSTREAM_PORT = os.environ.get('UPSTREAM_PORT', '9001')
-HEALTH_TIMEOUT = float(os.environ.get('REGISTER_HEALTH_TIMEOUT', '5'))
-COMMAND_TIMEOUT = float(os.environ.get('REGISTER_COMMAND_TIMEOUT', '15'))
-READ_TIMEOUT = float(os.environ.get('REGISTER_READ_TIMEOUT', '10'))
-URI_RE = re.compile(r'^https://([a-z0-9]+)-(?:\{\{port\}\}|[0-9]+)\.cnb\.run$')
-TOKEN = ''
-# A file on disk does not prove nginx has loaded it. Re-apply once after this
-# process starts; only a successful reload establishes this in-process cache.
-APPLIED = None
+import cnb_accounts
+
+CONF = {
+    'accounts': os.environ.get('CNB_ACCOUNTS_FILE', cnb_accounts.DEFAULT_PATH),
+    'env_file': os.environ.get('REGISTER_ENV_FILE', '/root/.cnb/register.env'),
+    'seed_key_file': os.environ.get('REGISTER_SEED_KEY_FILE', '/root/.cnb/client-key'),
+    'listen_port': int(os.environ.get('REGISTER_PORT', '9003')),
+    'default_port': int(os.environ.get('UPSTREAM_PORT', '9001')),
+    'health_timeout': float(os.environ.get('REGISTER_HEALTH_TIMEOUT', '5')),
+    'read_timeout': float(os.environ.get('REGISTER_READ_TIMEOUT', '10')),
+}
+# <business_id>-<port>.cnb.run; the workspace may report {{port}} unrendered.
+URI_RE = re.compile(r'^https://([a-z0-9]+)-(?:\{\{port\}\}|([0-9]{1,5}))\.cnb\.run$')
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -37,21 +42,19 @@ _health_opener = urllib.request.build_opener(
     urllib.request.ProxyHandler({}), _NoRedirect)
 
 
-def load_token():
+def read_registry():
+    """Current registry, or an empty one when the file does not exist yet."""
     try:
-        with open(ENV_FILE) as f:
-            for line in f:
-                if line.startswith('REG_TOKEN='):
-                    return line.split('=', 1)[1].strip().strip('"').strip("'")
-    except OSError:
-        pass
-    return ''
+        return cnb_accounts.load(CONF['accounts'])
+    except cnb_accounts.RegistryError:
+        return {'version': cnb_accounts.VERSION, 'accounts': {}}
 
 
-def candidate_healthy(sub):
-    url = 'https://%s-%s.cnb.run/health' % (sub, UPSTREAM_PORT)
+def candidate_healthy(host):
+    """Does https://<host>/health answer 200 with the workspace proxy's JSON?"""
     try:
-        with _health_opener.open(url, timeout=HEALTH_TIMEOUT) as response:
+        with _health_opener.open('https://%s/health' % host,
+                                 timeout=CONF['health_timeout']) as response:
             if response.status != 200:
                 return False
             body = response.read(65537)
@@ -63,90 +66,68 @@ def candidate_healthy(sub):
         return False
 
 
-def atomic_write(path, content):
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix='.cnb-register-', dir=directory)
+def register(token, business_id, port):
+    """Point one account at a workspace, after proving that workspace is healthy.
+
+    `business_id` is the CNB workspace's id (the `-<port>.cnb.run` host prefix),
+    never a full host. Returns (http_status, result) or None when the token
+    belongs to no account. The registry write is atomic, so the relay sees either
+    the previous or the new upstream, never a partial document.
+    """
+    doc = read_registry()
+    account_id = cnb_accounts.account_for_token(doc, token)
+    if account_id is None:
+        return None
+    upstream = '%s-%d.cnb.run' % (business_id, port)
+    if not candidate_healthy(upstream):
+        return 503, {'ok': False, 'error': 'candidate health check failed',
+                     'account': account_id, 'upstream': upstream}
+    entry = doc['accounts'][account_id]
+    if entry['upstream'] == upstream and entry['port'] == port:
+        return 200, {'ok': True, 'switched': False, 'account': account_id,
+                     'upstream': upstream}
+    cnb_accounts.dump(CONF['accounts'],
+                      cnb_accounts.add_account(doc, account_id,
+                                               dict(entry, upstream=upstream, port=port)))
+    return 200, {'ok': True, 'switched': True, 'account': account_id, 'upstream': upstream}
+
+
+def seed_primary():
+    """Fold a pre-multi-account deployment into the primary account, once.
+
+    Upgraded installations only have /root/.cnb/register.env (the shared token)
+    and /root/.cnb/client-key (the client key the workspace expects). Importing
+    both keeps the existing client working across the upgrade without asking it
+    to re-register.
+    """
     try:
-        with os.fdopen(fd, 'w') as f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-
-
-def nginx_command(args):
-    result = subprocess.run(args, capture_output=True, text=True,
-                            timeout=COMMAND_TIMEOUT)
-    if result.returncode:
-        raise RuntimeError('%s failed: %s' % (args[0], result.stderr[-300:]))
-
-
-def switch(sub):
-    global APPLIED
-    if not candidate_healthy(sub):
-        return {'ok': False, 'error': 'candidate health check failed', 'sub': sub}
-    new = 'map $request_uri $cnb_ai_upstream { default %s-%s.cnb.run:443; }\n' % (sub, UPSTREAM_PORT)
+        with open(CONF['env_file'], encoding='utf-8') as f:
+            token = next((line.split('=', 1)[1].strip().strip('"').strip("'")
+                          for line in f if line.startswith('REG_TOKEN=')), '')
+    except OSError:
+        return
+    if not token:
+        return
+    doc = read_registry()
+    if any(entry['reg_token'] == token for entry in doc['accounts'].values()):
+        return
     try:
-        with open(CONF) as f:
-            cur = f.read()
-    except FileNotFoundError:
-        cur = None
-    except OSError as e:
-        return {'ok': False, 'error': 'cannot read current config', 'detail': str(e)[:200]}
-    if cur == new and APPLIED == new:
-        return {'ok': True, 'switched': False, 'sub': sub}
-
-    published = False
-    reload_attempted = False
-    try:
-        atomic_write(CONF, new)
-        published = True
-        nginx_command(['nginx', '-t'])
-        reload_attempted = True
-        nginx_command(['systemctl', 'reload', 'nginx'])
-        APPLIED = new
-        return {'ok': True, 'switched': True, 'sub': sub}
-    except (OSError, subprocess.TimeoutExpired, RuntimeError) as e:
-        APPLIED = None
-        error = {'ok': False, 'error': 'upstream switch failed', 'detail': str(e)[:300]}
-        if published:
-            try:
-                if cur is None:
-                    os.unlink(CONF)
-                else:
-                    atomic_write(CONF, cur)
-                # A failed/timed-out reload may already have signalled nginx.
-                # Restore both disk and runtime rather than only the file.
-                if reload_attempted:
-                    nginx_command(['nginx', '-t'])
-                    nginx_command(['systemctl', 'reload', 'nginx'])
-                    APPLIED = cur
-                error['rolled_back'] = True
-            except (OSError, subprocess.TimeoutExpired, RuntimeError) as rollback_error:
-                error['rolled_back'] = False
-                error['rollback_detail'] = str(rollback_error)[:300]
-        return error
+        with open(CONF['seed_key_file'], encoding='utf-8') as f:
+            key = f.read().strip()
+    except OSError:
+        print('register: %s missing; cannot adopt the existing client key'
+              % CONF['seed_key_file'], file=sys.stderr)
+        return
+    entry = cnb_accounts.account_doc('primary', key=key, reg_token=token,
+                                     port=CONF['default_port'])
+    cnb_accounts.dump(CONF['accounts'], cnb_accounts.add_account(doc, 'primary', entry))
+    print('register: adopted primary account from %s' % CONF['env_file'], file=sys.stderr)
 
 
 class H(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
-        self.connection.settimeout(READ_TIMEOUT)
-
-    def authorized(self):
-        # Compare bytes: hmac.compare_digest raises TypeError on a non-ASCII str,
-        # and a crafted header would then escape the handler and surface as a 502.
-        try:
-            return bool(TOKEN) and hmac.compare_digest(
-                self.headers.get('X-Reg-Token', '').encode('utf-8', 'replace'),
-                TOKEN.encode('utf-8'))
-        except (TypeError, ValueError):
-            return False
+        self.connection.settimeout(CONF['read_timeout'])
 
     def reply(self, status, result):
         payload = json.dumps(result).encode()
@@ -156,18 +137,28 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(payload)
-        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+        except OSError:
+            # The caller hung up mid-answer (timeout, aborted connection). There is
+            # nobody left to tell, and letting it escape would only log a traceback.
             pass
 
+    def token(self):
+        """Header value as bytes, so a non-ASCII header can never raise here."""
+        return self.headers.get('X-Reg-Token', '').encode('utf-8', 'replace')
+
     def do_GET(self):
-        if not self.authorized():
+        doc = read_registry()
+        account_id = cnb_accounts.account_for_token(doc, self.token())
+        if account_id is None:
             return self.reply(403, {'ok': False, 'error': 'bad token'})
-        self.reply(200, {'service': 'cnb-register', 'ok': True})
+        entry = doc['accounts'][account_id]
+        self.reply(200, {'service': 'cnb-register', 'ok': True, 'account': account_id,
+                         'upstream': entry['upstream'], 'port': entry['port']})
 
     def do_POST(self):
         if self.path != '/register':
             return self.reply(404, {'ok': False, 'error': 'not found'})
-        if not self.authorized():
+        if not self.token():
             return self.reply(403, {'ok': False, 'error': 'bad token'})
         try:
             length = int(self.headers.get('Content-Length', '0') or 0)
@@ -182,17 +173,24 @@ class H(BaseHTTPRequestHandler):
             return self.reply(408, {'ok': False, 'error': 'request body timeout'})
         except (OSError, ValueError):
             return self.reply(400, {'ok': False, 'error': 'bad json'})
-        m = URI_RE.fullmatch(uri) if isinstance(uri, str) else None
-        if not m:
+        match = URI_RE.fullmatch(uri) if isinstance(uri, str) else None
+        if not match:
             return self.reply(400, {'ok': False, 'error': 'uri not match PROXY_URI pattern'})
-        result = switch(m.group(1))
+        port = int(match.group(2)) if match.group(2) else CONF['default_port']
+        if not 1 <= port <= 65535:
+            return self.reply(400, {'ok': False, 'error': 'uri port out of range'})
+        outcome = register(self.token(), match.group(1), port)
+        if outcome is None:
+            print('register: unknown token', flush=True)
+            return self.reply(403, {'ok': False, 'error': 'bad token'})
+        status, result = outcome
         print('register:', json.dumps(result, ensure_ascii=False), flush=True)
-        self.reply(200 if result.get('ok') else 503, result)
+        self.reply(status, result)
 
     def log_message(self, fmt, *args):
         pass
 
 
 if __name__ == '__main__':
-    TOKEN = load_token()
-    HTTPServer(('127.0.0.1', LISTEN_PORT), H).serve_forever()
+    seed_primary()
+    HTTPServer(('127.0.0.1', CONF['listen_port']), H).serve_forever()

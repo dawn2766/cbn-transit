@@ -1,9 +1,12 @@
 [Unit]
-Description=CNB AI proxy self-registration endpoint
+Description=CNB AI proxy self-registration endpoint (multi-account)
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/python3 /usr/local/bin/cnb-register.py
+# The registry it writes must stay readable only by the relay's user.
+ExecStart=/usr/bin/python3 /opt/cnb-imgre/cnb-register.py
+Environment=PYTHONPATH=/opt/cnb-imgre
+Environment=CNB_ACCOUNTS_FILE=/etc/cnb-ai/config/accounts.json
 Restart=always
 RestartSec=3
 # Single-threaded HTTP server: a hung candidate probe must not keep a restart

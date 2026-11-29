@@ -3,33 +3,59 @@
 安装步骤见 [README](../README.md)，逐层排障见 [OPERATIONS](OPERATIONS.md)。
 本文件只记录**部署前要想清楚的判断**、**容易踩且会静默生效的坑**，以及验收动作。
 
-## 1. 开工前先确认的五件事
+## 1. 开工前先确认的六件事
 
 答案会改变方案，别假设：
 
 1. **有域名 + 一台能对公网开 443 的 VPS 吗？** 两者都没有就没有固定域名，
    只能用会漂移的 `https://<子域名>-9001.cnb.run` 并手工改 `baseURL`。
    VPS 的 443 必须对公网可达——工作区要回连 `POST /ops/register`。
-2. **代码仓库是公开还是私有？** 别凭印象，直接验：
+2. **要接几个 CNB 账号？** 多账号不是一个账号开几个 Key：**客户端 Key 属于具体账号**
+   （它同时是那个账号工作区的 `PROXY_KEY`），账号数 = 工作区数 = 注册表条目数。
+   每个账号要各自建组织、仓库、秘钥仓库和工作区。账号之间**额度完全独立**，
+   本仓库不做配额池化，也不允许一个账号的 Key 借用另一个账号的额度。
+3. **代码仓库是公开还是私有？** 别凭印象，直接验：
 
    ```bash
    curl -s -o /dev/null -w '%{http_code}\n' "https://cnb.cool/<org>/<repo>/raw/main/.cnb.yml"
    ```
 
    不带凭据返回 `200` 就是公开，那么里面出现过的任何值都按已泄露处理。
-3. **工作区代理占哪个端口？** 默认 `9001`（`PROXY_PORT`）。它同时出现在
+4. **工作区代理占哪个端口？** 默认 `9001`（`PROXY_PORT`）。它同时出现在
    子域名（`-9001`）和 `CNB_VSCODE_PROXY_URI` 里。改端口要同步三处：
-   工作区 `PROXY_PORT`、`install.sh --port`（写进 `cnb-register` 的
-   systemd drop-in）、看门狗的 `UPSTREAM_PORT`。
-4. **默认分支叫什么？** `.cnb.yml` 的 keepalive cron 写在 `main:` 键下；
+   该账号 `put-account ... --port`、工作区 `PROXY_PORT`、看门狗的默认端口。
+   一个域名下**不同账号可以用不同端口**，注册表按账号记。
+5. **默认分支叫什么？** `.cnb.yml` 的 keepalive cron 写在 `main:` 键下；
    分支不叫 `main` 就改名键或改分支，否则 cron **静默不触发**。
-5. **这台机器/这个域名上还有别的站点吗？** 永远只新增 `server_name` 块，
+6. **这台机器/这个域名上还有别的站点吗？** 永远只新增 `server_name` 块，
    不动既有 vhost，最后确认其它站点仍然正常。
 
-## 2. 密钥隔离（最容易出事的一步）
+## 2. 账号模型与三条不变量
+
+`/etc/cnb-ai/config/accounts.json`（root:root 600）是唯一事实源：
+
+| 字段 | 谁写 | 谁读 | 含义 |
+|---|---|---|---|
+| `key_sha256` | `put-account` | 中继 | 客户端 Key 的摘要；明文**从不落盘** |
+| `reg_token` | `put-account`（生成）/ 注册服务 | 注册服务 | 该账号的 `X-Reg-Token`，账号间不得复用 |
+| `upstream` | 注册服务 | 中继 | 当前 `business_id-端口.cnb.run`，未注册为空 |
+| `port` | 注册服务 / `--port` | 中继、看门狗 | 工作区代理端口 |
+| `repo` | `put-account` | 看门狗 | 该账号的 `org/repo` |
+| `cnb_token` | `put-account` | 看门狗 | 该账号的 CNB 个人令牌 |
+
+三条不变量（测试里逐条钉住，[tests/test_accounts.py](../tests/test_accounts.py)）：
+
+1. **Key 只选一个账号**，未注册的 Key 在中继层 401，不落到任何工作区；
+2. **前转的是客户端自己的 Key**，中继不替换凭据，工作区仍是最终裁判；
+3. **一个账号的重注册只能推动自己的上游**，`reg_token` 账号间唯一。
+
+> 因此 `proxy.yml` 里的 `PROXY_KEY` 与注册表里该账号的 Key 摘要**必须是同一把 Key**。
+> 写错了的表现是：该 Key 在中继层就 401，或工作区回 401 `invalid api key`。
+
+## 3. 密钥隔离（最容易出事的一步）
 
 `.cnb.yml` 里 **`env:` 会静默覆盖 `imports:`**。凭据同时出现在两处时，
-流水线看起来一切正常，而明文已经进了 git 历史。所以：
+流水线看起来一切正常，而明文已经进了 git 历史。所以**每个账号**都要：
 
 | 仓库 | 可见性 | 放什么 | 允许放密钥 |
 |---|---|---|---|
@@ -39,8 +65,8 @@
 私有仓库的 `proxy.yml`：
 
 ```yaml
-PROXY_KEY: "sk-<openssl rand -hex 24>"
-REG_TOKEN: "<与服务器 /root/.cnb/register.env 相同>"
+PROXY_KEY: "sk-<该账号的客户端 Key>"
+REG_TOKEN: "<该账号的 REG_TOKEN，与注册表一致>"
 REGISTER_URL: "https://<域名>/ops/register"
 ```
 
@@ -55,24 +81,23 @@ git log -p -- .cnb.yml | grep -E 'sk-[0-9a-f]{16,}' && echo "历史已泄露 →
 
 历史泄露时**轮换**，不要花力气洗历史：轮换很便宜，判断“有没有被抓走”很贵。
 
-## 3. 证书续期会静默毁掉中转
+## 4. 证书续期会静默毁掉中转
 
-**这个坑踩过一次。** `certbot --nginx` 续期时可能重写 vhost，把 `resolver`
+**这个坑踩过一次。** `certbot --nginx` 续期时可能重写 vhost，把 relay location
 或整段 `location /` 打回原形；域名几小时后才失效，而且当时没有明显线索。
 
 vhost 定稿之后必须跑一次：
 
 ```bash
 certbot renew --dry-run
-grep -c 'resolver' /etc/nginx/sites-available/<域名>              # ≥ 1
-grep -c 'cnb_ai_upstream' /etc/nginx/sites-available/<域名>       # ≥ 2
-test -f /etc/nginx/conf.d/cnb-ai-upstream.conf && echo map-ok
+grep -c 'cnb_imgsanitize' /etc/nginx/sites-available/<域名>   # ≥ 2（location / 与 error_page 目标）
+grep -c '\$cnb_ai_upstream' /etc/nginx/sites-available/<域名> # = 0（多账号版不再用上游变量）
 nginx -t && systemctl reload nginx
 ```
 
-之后每次续期都复查这四项。
+之后每次续期都复查这三项。
 
-## 4. 把工作区接到中转端
+## 5. 把工作区接到中转端
 
 `.cnb.yml` 两个阶段都要 `imports:`，`env:` 里只放非密钥值
 （`REGISTER_URL` 在私密文件里，也可以放 `env:`，它本身不是密钥）：
@@ -105,32 +130,58 @@ main:
 `deploy/start.sh` 注册失败**非致命**，cron 是兜底。不要改成 `exit 1`：
 中转端抖一下就会让每次工作区启动变红。
 
-## 5. 验收：主动把自愈打断一次
+## 6. 验收：双账号 + 主动打断自愈
 
-设计说明不算证据，部署当天手动破一次：
+设计说明不算证据，部署当天手动破一次。
+
+**双账号路由**（把 `A` / `B` 换成两个账号的 Key）：
 
 ```bash
-sudo cp /etc/nginx/conf.d/cnb-ai-upstream.conf /tmp/map.bak
-sudo sed -i 's/[a-z0-9]*-9001/deadrot0-9001/' /etc/nginx/conf.d/cnb-ai-upstream.conf
-sudo nginx -t && sudo systemctl reload nginx
-watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/health"
+for k in "$A" "$B"; do
+  printf 'models: '
+  curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models -H "Authorization: Bearer $k"
+done
+curl -s -o /dev/null -w 'unknown key: %{http_code}\n' https://<域名>/v1/models \
+  -H 'Authorization: Bearer definitely-not-a-key'        # 期望 401
+BASE_URL=https://<域名> PROXY_KEY=$A OTHER_KEY=$B ./smoke-test.sh
 ```
 
-应当在下一次 cron（≤5 分钟）或下一次看门狗（≤1 分钟）内从 503 恢复 200，
-并能在 `journalctl -u cnb-register` 与 `/var/log/cnb-ai-watchdog.log` 看到
-对应流水。恢复后删掉 `/tmp/map.bak`。
+两个 Key 都要 `200`；然后**只对 A 做一次重注册**，B 的 `upstream` 必须不变：
 
-2026-11-04 的历史观测：cron 路径约 82 秒恢复。这是当时的结果，不是对当前
-控制器的时长承诺。
+```bash
+sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json list
+```
 
-## 6. 密钥轮换顺序
+**打断自愈**：把某个账号的 upstream 改坏，再确认它自己恢复且另一个账号全程正常。
 
-顺序错了会出现“一把钥还活着、另一把已经死了”的中间态。按这个顺序：
+```bash
+sudo cp /etc/cnb-ai/config/accounts.json /tmp/accounts.bak
+sudo python3 - <<'PY'
+import json
+p = '/etc/cnb-ai/config/accounts.json'
+d = json.load(open(p))
+d['accounts']['primary']['upstream'] = 'deadrot0-9001.cnb.run'
+json.dump(d, open(p, 'w'), indent=2)
+PY
+watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models -H 'Authorization: Bearer $A'"
+```
+
+应当在下一次 cron（≤5 分钟）或看门狗（≤1 分钟）内恢复 `200`，并能在
+`journalctl -u cnb-register` 与 `/var/log/cnb-ai-watchdog.log` 看到对应流水。
+恢复后用 `/tmp/accounts.bak` 覆盖回去（或让它自己重新注册）。
+
+2026-11-04 的历史观测：cron 路径约 82 秒恢复。这是当时单账号的结果，不是对当前
+多账号控制器的时长承诺。
+
+## 7. 密钥轮换顺序（按账号）
+
+顺序错了会出现“一把钥还活着、另一把已经死了”的中间态。**只影响被轮换的账号**，
+其它账号的 Key 全程不需要动。按这个顺序：
 
 1. **生成**：`openssl rand -hex 24`（`PROXY_KEY` 前面加 `sk-`）。
 2. **私密仓库先改** `proxy.yml`。
-3. **中转端 `REG_TOKEN`**（只在轮换它时）：改 `/root/.cnb/register.env`
-   （`chmod 600`）→ `systemctl restart cnb-register`。
+3. **注册表**：`put-account --id <账号> --key-file <新 key 文件>`；
+   轮换 `REG_TOKEN` 时同时给 `--reg-token <新值>`，并 `systemctl restart cnb-register`。
 4. **工作区重启**：正常重启走 `start.sh` 自己重读 `imports:`。
    热重启容易踩坑：`CNB_TOKEN` / `CNB_REPO_SLUG` / `CNB_VSCODE_PROXY_URI`
    都在 `/etc/profile` 里，非登录 shell 读不到，必须显式传：
@@ -142,50 +193,54 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/health"
    PROXY_KEY=<新 KEY> REG_TOKEN=<新 TOKEN> REGISTER_URL=https://<域名>/ops/register \
      nohup node server.mjs > proxy.log 2>&1 &
    sleep 5 && curl -s 127.0.0.1:9001/health
-   curl -sS -X POST https://<域名>/ops/register -H "X-Reg-Token: <新 TOKEN>" \
-     -H 'Content-Type: application/json' -d "{\"uri\":\"$(getvar CNB_VSCODE_PROXY_URI)\"}"
    ```
 
 5. **客户端**换 key 并重启。
-6. **双向验收**：
+6. **双向验收**（含“别的账号没被牵连”）：
 
    ```bash
    curl -s -o /dev/null -w 'new key: %{http_code}\n' https://<域名>/v1/models -H "Authorization: Bearer <新>"
    curl -s -o /dev/null -w 'old key: %{http_code}\n' https://<域名>/v1/models -H "Authorization: Bearer <旧>"  # 期望 401
+   curl -s -o /dev/null -w 'other:   %{http_code}\n' https://<域名>/v1/models -H "Authorization: Bearer <B 账号>"
    curl -s -o /dev/null -w 'old reg: %{http_code}\n' -X POST https://<域名>/ops/register \
      -H "X-Reg-Token: <旧 TOKEN>" -H 'Content-Type: application/json' -d '{"uri":"https://aaaa-9001.cnb.run"}'  # 期望 403
    ```
 
-## 7. 全部可配环境变量
+## 8. 全部可配环境变量
 
 除 `.env.example` 模板外，以下变量由代码直接读取（都有默认值，一般不用改）：
 
 | 变量 | 默认 | 读取者 | 作用 |
 |---|---|---|---|
+| `CNB_ACCOUNTS_FILE` | `/etc/cnb-ai/config/accounts.json` | 中继、注册服务、看门狗 | 账号注册表（systemd 已固定） |
 | `CNB_RELAY_BODY_BUFFER_BYTES` | `536870912` | imgsanitize.py | 中继共享原始请求体预算 |
-| `UPSTREAM_CONF` | `/etc/nginx/conf.d/cnb-ai-upstream.conf` | cnb-register.py、imgsanitize.py | 上游 map 文件（读写指针） |
-| `REGISTER_ENV_FILE` | `/root/.cnb/register.env` | cnb-register.py、watchdog | `REG_TOKEN` 所在文件 |
+| `REGISTER_ENV_FILE` | `/root/.cnb/register.env` | cnb-register.py | 仅升级时导入 `primary` 用 |
+| `REGISTER_SEED_KEY_FILE` | `/root/.cnb/client-key` | cnb-register.py | 升级时 `primary` 的客户端 Key |
 | `REGISTER_PORT` | `9003` | cnb-register.py | 注册服务监听端口（nginx 里要同步） |
-| `UPSTREAM_PORT` | `9001` | cnb-register.py、watchdog | 工作区代理端口（`--port` 会写成 systemd drop-in） |
+| `UPSTREAM_PORT` | `9001` | cnb-register.py | 注册 URI 未带端口时的默认端口 |
 | `REGISTER_HEALTH_TIMEOUT` | `5` | cnb-register.py | 候选工作区 `/health` 探测超时（秒） |
-| `REGISTER_COMMAND_TIMEOUT` | `15` | cnb-register.py | `nginx -t` / `systemctl reload` 超时（秒） |
 | `REGISTER_READ_TIMEOUT` | `10` | cnb-register.py | 读请求体超时（秒） |
-| `FIXED_URL`、`REGISTER_URL`、`CNB_REPO`、`CNB_TOKEN` | 见模板 | watchdog | 四个必填项；缺任一项直接 `exit 78`，不探测 |
+| `FIXED_URL`、`CNB_ACCOUNTS_FILE` | 见模板 | watchdog | 必填项；缺任一项直接 `exit 78`，不探测 |
 | `FAKEDEATH_STOP_WAIT` | `5` | watchdog | stop 与 start 之间的等待（秒） |
-| `CNB_API`、`WATCHDOG_LOG`、`WATCHDOG_STATE_DIR` | 见模板 | watchdog | 平台基址、日志、状态目录 |
+| `CNB_API`、`WATCHDOG_LOG`、`WATCHDOG_STATE_DIR`、`PYTHON` | 见模板 | watchdog | 平台基址、日志、状态目录、解释器 |
 
-`cnb-register.py` 与 `cnb-ai-watchdog.sh` 的注释指向本文件（`docs/DEPLOYMENT.md`）。
+`cnb-register.py`、`cnb-ai-watchdog.sh`、`imgsanitize.py` 的注释指向本文件。
 
-## 8. 仍然没有验证过的事
+## 9. 仍然没有验证过的事
 
 诚实记录，免得后续重复推导：
 
+- **多账号并发恢复没有被真机演练过**：单账号的 cron 重注册与看门狗重启路径有
+  2026-11-04/05 的观测；多账号版的状态文件按账号隔离是代码与离线测试保证的，
+  上线后应按 §6 对每个账号各演练一次。
 - **工作区回收时 `start.sh` 自注册这条路径没有被直接观测到**：被观测到的是
   cron 重注册（82 秒恢复），两者共用同一套 `imports:` + `POST /ops/register`
   逻辑。2026-11-04→05 夜间确实发生过一次回收且域名跟上了，但在没有抓启动
   日志之前应把它归功于 cron。
 - **仓库可见性不能通过 CNB OpenAPI 修改**（`PATCH /{repo}` 只接受
   description/site/topics/license）。把代码仓库设为私有是页面上的手动操作。
-- **上游 DNS 是请求时解析的**（变量 `proxy_pass`）。VPS 自己的 resolver 坏掉
-  时，即使 map 和工作区都正常，每个请求也会 502。
-- 离线回归测试不能证明故障恢复能力；控制器改动必须重新部署并跑 §5 的演练。
+- **OpenAPI 不能删除仓库**：`DELETE /{repo}` 在 `group_protection=1` 时返回
+  `412 errcode 9`（root group management rules）。`PUT /<group>/-/settings`
+  可以临时置 `group_protection:0`，但 `Secret` 可见性的仓库仍然拒绝 token
+  访问（`403 Secret repos do not support token access`），只能页面删。
+- 离线回归测试不能证明故障恢复能力；控制器改动必须重新部署并跑 §6 的演练。

@@ -1,9 +1,9 @@
 #!/bin/bash
-# install.sh - install / refresh the CBN relay components on the relay VPS.
+# install.sh - install / refresh the multi-account CBN relay on the relay VPS.
 #
 # Idempotent: safe to re-run after a `git pull`. It installs files, renders the
-# nginx vhost for your domain, seeds the map file, and restarts the services.
-# It never touches other vhosts on the box.
+# nginx vhost for your domain, seeds the account registry, and restarts the
+# services. It never touches other vhosts on the box.
 #
 #   sudo ./install.sh --domain ai.example.com [--email you@example.com] [--yes]
 #
@@ -15,9 +15,9 @@
 #   --yes                non-interactive; also implied when stdin is not a terminal
 #
 # After a successful run:
-#   1. put REG_TOKEN in /root/.cnb/register.env  (printed below if newly generated)
+#   1. create one account per CNB account you want to serve (see the summary)
 #   2. fill /etc/cnb-ai-watchdog.env from deploy/env/cnb-ai-watchdog.env.example
-#   3. add the same REG_TOKEN to the CNB secrets repo, set REGISTER_URL in .cnb.yml
+#   3. add each account's REG_TOKEN to its CNB secrets repo and set REGISTER_URL
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -56,12 +56,15 @@ if [ -z "$DOMAIN" ]; then
 fi
 
 say() { printf '\n== %s\n' "$*"; }
+REG_DIR=/etc/cnb-ai/config
+ACCOUNTS="$REG_DIR/accounts.json"
 
 say "1/8 checking prerequisites"
 for bin in nginx python3 curl openssl; do
   command -v "$bin" >/dev/null || { echo "missing: $bin" >&2; exit 1; }
 done
 # Pillow is required for image reduction; orjson is an optional accelerator.
+# cnb_accounts.py reads the registry for both the relay and the register service.
 python3 - <<'PY' || { echo "Pillow missing: pip3 install pillow (or apt install python3-pil)" >&2; exit 1; }
 import PIL  # noqa: F401
 PY
@@ -71,46 +74,47 @@ say "2/8 installing relay code to /opt/cnb-imgre"
 install -d -m 755 /opt/cnb-imgre
 install -m 755 "$SRC_DIR/deploy/imgsanitize.py"    /opt/cnb-imgre/imgsanitize.py
 install -m 644 "$SRC_DIR/deploy/image_budget.py"   /opt/cnb-imgre/image_budget.py
+install -m 644 "$SRC_DIR/deploy/cnb_accounts.py"   /opt/cnb-imgre/cnb_accounts.py
 
 say "3/8 installing register service"
+install -d -m 700 /etc/cnb-ai /etc/cnb-ai/config
+# The registry holds per-account client-key digests and CNB tokens: root only.
+if [ ! -f "$ACCOUNTS" ]; then
+  printf '{\n  "version": 1,\n  "accounts": {}\n}\n' > "$ACCOUNTS"
+  chmod 600 "$ACCOUNTS"
+  echo "seeded empty account registry at $ACCOUNTS"
+else
+  chmod 600 "$ACCOUNTS"
+  echo "kept existing account registry at $ACCOUNTS"
+fi
+install -m 644 "$SRC_DIR/deploy/cnb_accounts.py" /usr/local/bin/cnb_accounts.py
+install -m 755 "$SRC_DIR/deploy/cnb-register.py" /usr/local/bin/cnb-register.py
+install -m 644 "$SRC_DIR/deploy/systemd/cnb-register.service" /etc/systemd/system/
+# Adopt a pre-multi-account install: the old shared REG_TOKEN plus the client key
+# the workspace was started with become the `primary` account.
 REG_ENV=/root/.cnb/register.env
-install -d -m 700 /root/.cnb
 if [ ! -f "$REG_ENV" ]; then
+  install -d -m 700 /root/.cnb
   NEW_TOKEN="$(openssl rand -hex 24)"
   umask 077
   printf 'REG_TOKEN=%s\n' "$NEW_TOKEN" > "$REG_ENV"
   chmod 600 "$REG_ENV"
-  echo "generated REG_TOKEN (also needed in the CNB secrets repo): $NEW_TOKEN"
+  echo "generated REG_TOKEN for the first account: $NEW_TOKEN"
 else
   chmod 600 "$REG_ENV"
   echo "kept existing $REG_ENV"
-fi
-install -m 755 "$SRC_DIR/deploy/cnb-register.py" /usr/local/bin/cnb-register.py
-install -m 644 "$SRC_DIR/deploy/systemd/cnb-register.service" /etc/systemd/system/
-# Pin the workspace port the register service health-probes. Written every run (and
-# removed when it is back to 9001) so a changed --port can never leave a stale
-# drop-in that probes the wrong port.
-DROPIN_DIR=/etc/systemd/system/cnb-register.service.d
-if [ "$PORT" != "9001" ]; then
-  install -d -m 755 "$DROPIN_DIR"
-  printf '[Service]\nEnvironment=UPSTREAM_PORT=%s\n' "$PORT" > "$DROPIN_DIR/port.conf"
-  chmod 644 "$DROPIN_DIR/port.conf"
-  echo "register service pinned to workspace port $PORT (systemd drop-in)"
-elif [ -f "$DROPIN_DIR/port.conf" ]; then
-  rm -f "$DROPIN_DIR/port.conf"
-  echo "removed the stale port drop-in (workspace port is back to 9001)"
 fi
 
 say "4/8 installing request relay service"
 install -m 644 "$SRC_DIR/deploy/systemd/cnb-imgsanitize.service" /etc/systemd/system/
 
 say "5/8 installing nginx pieces"
-# Order matters: the map file must exist before the vhost that references it.
-if [ ! -f /etc/nginx/conf.d/cnb-ai-upstream.conf ]; then
-  install -m 644 "$SRC_DIR/deploy/nginx/conf.d/cnb-ai-upstream.conf" /etc/nginx/conf.d/
-  echo "seeded /etc/nginx/conf.d/cnb-ai-upstream.conf (placeholder upstream)"
-else
-  echo "kept existing /etc/nginx/conf.d/cnb-ai-upstream.conf"
+# The multi-account design needs no nginx upstream map: the relay picks the
+# upstream per request from accounts.json. Remove the old single-upstream map so
+# a stale file cannot mislead an operator.
+if [ -f /etc/nginx/conf.d/cnb-ai-upstream.conf ]; then
+  mv -f /etc/nginx/conf.d/cnb-ai-upstream.conf /etc/nginx/conf.d/cnb-ai-upstream.conf.removed
+  echo "retired /etc/nginx/conf.d/cnb-ai-upstream.conf (upgrades keep it as .removed)"
 fi
 install -m 644 "$SRC_DIR/deploy/nginx/conf.d/cnb-imgsanitize.conf" /etc/nginx/conf.d/
 install -m 644 "$SRC_DIR/deploy/nginx/conf.d/cnb-register-ratelimit.conf" /etc/nginx/conf.d/
@@ -163,27 +167,45 @@ say "8/8 local health check"
 sleep 1
 curl -sf --max-time 5 http://127.0.0.1:9004/healthz >/dev/null && echo "relay :9004 responding" || echo "warning: relay :9004 not responding yet"
 systemctl is-active cnb-register cnb-imgsanitize nginx
+echo
+python3 /usr/local/bin/cnb_accounts.py --path "$ACCOUNTS" list || true
 
 cat <<EOF
 
 ----------------------------------------------------------------
 Installed. Remaining manual steps:
 
+  * Add one account per CNB account. The client key is what callers send and
+    also what that account's workspace was started with (PROXY_KEY):
+
+      install -d -m 700 $REG_DIR
+      printf '%s' '<client key>'  > /root/.cnb/key.<id>; chmod 600 /root/.cnb/key.<id>
+      printf '%s' '<CNB personal token>' > /root/.cnb/cnb.<id>; chmod 600 /root/.cnb/cnb.<id>
+      python3 /usr/local/bin/cnb_accounts.py --path $ACCOUNTS put-account \\
+        --id <id> --key-file /root/.cnb/key.<id> --repo <org>/<repo> \\
+        --port $PORT --reg-token \$(openssl rand -hex 24) \\
+        --cnb-token-file /root/.cnb/cnb.<id>
+      python3 /usr/local/bin/cnb_accounts.py --path $ACCOUNTS list
+
+    Keep each printed reg_token: it goes into that account's private secrets
+    repo, where the workspace reads REG_TOKEN for self-registration.
+
   * Watchdog config (recommended):
       cp $SRC_DIR/deploy/env/cnb-ai-watchdog.env.example /etc/cnb-ai-watchdog.env
-      edit it (CNB_REPO, FIXED_URL, REGISTER_URL, CNB_TOKEN), chmod 600
+      edit it (FIXED_URL), chmod 600
       install -m 755 $SRC_DIR/deploy/cnb-ai-watchdog.sh /usr/local/bin/cnb-ai-watchdog.sh
       echo '* * * * * /usr/local/bin/cnb-ai-watchdog.sh >/dev/null 2>&1' | crontab -
 
-  * CNB side: put the same REG_TOKEN in your private secrets repo and set
+  * CNB side, per account: put that account's REG_TOKEN and the shared
       REGISTER_URL=https://$DOMAIN/ops/register
-    in the code repo's .cnb.yml (see README, "部署" step 2-3).
+    in its private secrets repo (see README, "部署" step 2-3).
 
   * Verify from a client network:
-      curl https://$DOMAIN/health
+      curl https://$DOMAIN/healthz
       ./smoke-test.sh    # BASE_URL=https://$DOMAIN PROXY_KEY=... ./smoke-test.sh
 
   * After a certbot renewal, re-check that the vhost still contains the
-    resolver line and the upstream map variable, then: nginx -t && systemctl reload nginx
+    resolver-free relay location and no upstream map, then:
+      nginx -t && systemctl reload nginx
 ----------------------------------------------------------------
 EOF

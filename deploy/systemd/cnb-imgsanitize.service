@@ -1,9 +1,11 @@
 [Unit]
-Description=CNB AI relay with request image budget
+Description=CNB AI relay (multi-account) with request image budget
 After=network.target
 
 [Service]
 ExecStart=/usr/bin/python3 /opt/cnb-imgre/imgsanitize.py
+Environment=PYTHONPATH=/opt/cnb-imgre
+Environment=CNB_ACCOUNTS_FILE=/etc/cnb-ai/config/accounts.json
 Restart=always
 RestartSec=2
 # SIGTERM stops admission; let the main process drain worker threads.

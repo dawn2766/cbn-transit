@@ -1,5 +1,5 @@
 #!/bin/bash
-# smoke-test.sh - verify a deployed relay layer by layer.
+# smoke-test.sh - verify a deployed multi-account relay layer by layer.
 #
 # Each check isolates one hop, so the first failure tells you exactly where the
 # chain is broken. Reads no secrets from disk: pass them in the environment.
@@ -7,11 +7,16 @@
 #   BASE_URL=https://ai.example.com PROXY_KEY=sk-... ./smoke-test.sh
 #   BASE_URL=https://ai.example.com PROXY_KEY=sk-... MODEL=deepseek-v4.1-flash ./smoke-test.sh
 #
+# Multi-account: run it once per account with that account's PROXY_KEY. Each run
+# proves that this key reaches its own workspace, and that a key of another
+# account (OTHER_KEY, optional) is routed independently.
+#
 # Exit code 0 = every check passed.
 set -uo pipefail
 
 BASE_URL="${BASE_URL:?set BASE_URL, e.g. https://ai.example.com}"
 PROXY_KEY="${PROXY_KEY:?set PROXY_KEY (the client key, not REG_TOKEN)}"
+OTHER_KEY="${OTHER_KEY:-}"
 MODEL="${MODEL:-}"
 TIMEOUT="${TIMEOUT:-30}"
 
@@ -24,14 +29,14 @@ head_() { printf '\n%s\n' "$*"; }
 code_of() { curl -s -o /tmp/smoke.$$ -w '%{http_code}' --max-time "$TIMEOUT" "$@"; }
 
 head_ "1. relay alive (no auth, CNB not involved)"
-c=$(code_of "$BASE_URL/health")
-if [ "$c" = "200" ] && grep -q '"status":"ok"' /tmp/smoke.$$; then
-  ok "GET /health -> 200 $(head -c 120 /tmp/smoke.$$)"
+c=$(code_of "$BASE_URL/healthz")
+if [ "$c" = "200" ]; then
+  ok "GET /healthz -> 200"
 else
-  bad "GET /health -> $c $(head -c 200 /tmp/smoke.$$)"
+  bad "GET /healthz -> $c (the relay process itself is down)"
 fi
 
-head_ "2. relay -> workspace with client auth"
+head_ "2. relay -> this key's workspace"
 c=$(code_of "$BASE_URL/v1/models" -H "Authorization: Bearer $PROXY_KEY")
 if [ "$c" = "200" ] && grep -q '"object"' /tmp/smoke.$$; then
   ok "GET /v1/models -> 200"
@@ -43,9 +48,22 @@ else
   bad "GET /v1/models -> $c $(head -c 200 /tmp/smoke.$$)"
 fi
 
-head_ "3. auth is actually enforced"
+head_ "3. an unknown key is refused by the relay"
 c=$(code_of "$BASE_URL/v1/models" -H "Authorization: Bearer definitely-not-the-key")
 [ "$c" = "401" ] && ok "wrong key -> 401" || bad "wrong key -> $c (expected 401)"
+
+if [ -n "$OTHER_KEY" ]; then
+  head_ "3b. another account's key is routed independently"
+  c=$(code_of "$BASE_URL/v1/models" -H "Authorization: Bearer $OTHER_KEY")
+  if [ "$c" = "200" ]; then
+    ok "second account key -> 200 (both accounts are live)"
+  else
+    del_key=$(grep -c '"data":\[\]' /tmp/smoke.$$ || true)
+    [ "$del_key" -gt 0 ] \
+      && warn "second account key -> 200 but advertises no models; that workspace may still be registering" \
+      || bad "second account key -> $c $(head -c 200 /tmp/smoke.$$)"
+  fi
+fi
 
 if [ -n "${MODEL:-}" ]; then
   head_ "4. end-to-end completion ($MODEL)"

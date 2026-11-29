@@ -1,0 +1,45 @@
+# /etc/cnb-ai/accounts.json  --  chmod 600, root only
+#
+# TEMPLATE. The live file is written by cnb-register.py (workspace
+# self-registration) and by `cnb_accounts.py put-account`. Never commit the live
+# copy: it carries each account's client-key digest, registration token and CNB
+# personal access token.
+#
+# Fields, per account:
+#   key_sha256  sha256 of the client key. The plaintext key is never stored; it
+#               is also that account's workspace PROXY_KEY, so the relay forwards
+#               the caller's own key and each workspace stays the last authority.
+#   reg_token   shared secret the workspace sends as X-Reg-Token; one per account
+#               so one workspace can never move another account's upstream.
+#   upstream    "<business_id>-<port>.cnb.run"; empty until a workspace registers.
+#   port        workspace proxy port (9001 unless the deploy changed it)
+#   repo        "<org>/<repo>" whose workspace serves this account (watchdog only)
+#   cnb_token   CNB personal access token used by the watchdog for this repo
+#
+# Create the file with the helper rather than by hand:
+#
+#   printf '%s' '<client key>'          > /root/.cnb/key.primary
+#   printf '%s' '<CNB personal token>'  > /root/.cnb/cnb.primary
+#   chmod 600 /root/.cnb/key.primary /root/.cnb/cnb.primary
+#   python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json \
+#     put-account --id primary --key-file /root/.cnb/key.primary \
+#     --repo <org>/<repo> --port 9001 --reg-token "$(openssl rand -hex 24)" \
+#     --cnb-token-file /root/.cnb/cnb.primary
+#
+# Shape of the live file:
+#
+# {
+#   "version": 1,
+#   "accounts": {
+#     "primary": {
+#       "key_sha256": "<64 lowercase hex>",
+#       "reg_token": "<16..128 of [A-Za-z0-9_-]>",
+#       "upstream": "aaaaaaaaaaaa-9001.cnb.run",
+#       "port": 9001,
+#       "repo": "your-org/cnb2dsh",
+#       "cnb_token": "<CNB personal access token>"
+#     }
+#   }
+# }
+#
+# This file itself is NOT read by the relay: see the helper above.

@@ -3,84 +3,115 @@
 按层排查，**在第一个失败的层停下**。部署步骤见 [README](../README.md)，
 部署前的判断项、密钥隔离与轮换见 [DEPLOYMENT](DEPLOYMENT.md)。
 
+## 先分清是「一个账号坏了」还是「整个中转坏了」
+
+多账号下这是第一个要回答的问题，它决定去查哪一层：
+
+```bash
+D=https://<域名>; A=<A 账号 Key>; B=<B 账号 Key>
+for k in "$A" "$B"; do
+  printf '%s: ' "$(echo "$k" | cut -c1-8)"
+  curl -s -o /dev/null -w '%{http_code}\n' "$D/v1/models" -H "Authorization: Bearer $k"
+done
+curl -s -o /dev/null -w 'unknown-key: %{http_code}\n' "$D/v1/models" -H 'Authorization: Bearer nope'
+```
+
+| 结果 | 结论 | 去查 |
+|---|---|---|
+| 全部 Key `401` | 中继读不到注册表，或注册表损坏 | 「注册表」一节 |
+| 某个 Key `401`，其它 `200` | 该 Key 不在注册表，或与工作区不一致 | 「单账号 401」一节 |
+| 某个 Key `502/503`，其它 `200` | 只有该账号的工作区不可用 | 「单账号不可用」一节 |
+| 全部 `502/503` | 中继进程或 nginx 挂了 | 「整层」一节 |
+
 ## 谁在探谁
 
 四套健康探测各自用途不同，看到"健康"要先确认是哪一套说的：
 
 | 探测者 | 探什么 | 超时 | 判定 |
 |---|---|---|---|
-| 客户端 / 你的 curl | `https://<域名>/health` → nginx → 工作区 | — | HTTP 200 |
-| `cnb-register.py` | 候选工作区 `https://<bid>-<port>.cnb.run/health` | 5s | 200 + JSON `status=="ok"`，不跟随跳转 |
-| `cnb-ai-watchdog.sh` | 固定域名 +（判定停机前）目标工作区直连 | 8–10s | 200 + JSON `status=="ok"` |
-| `imgsanitize.py` | 当前 `$cnb_ai_upstream/health` | 2s | 200 + `status=="ok"`，顺带记 `max_body_bytes` |
+| `cnb-register.py` | 该账号候选工作区 `https://<bid>-<port>.cnb.run/health` | 5s | 200 + JSON `status=="ok"`，不跟随跳转 |
+| `cnb-ai-watchdog.sh` | 固定域名（一次）+ 每个账号已注册的 upstream | 8–10s | 200 + JSON `status=="ok"` |
+| `imgsanitize.py` | 每个账号当前的 upstream `/health` | 2s | 200 + `status=="ok"`，顺带记 `max_body_bytes` |
+| 你的 curl | `https://<域名>/healthz`（中继自身） | — | HTTP 200 |
 
 ## 体检
 
 ```bash
-D=https://ai.example.com; K=$PROXY_KEY
+D=https://<域名>; K=<某个账号的 Key>
 
-curl -sS -o /dev/null -w 'health=%{http_code}\n' "$D/health"
+curl -sS -o /dev/null -w 'relay=%{http_code}\n' "$D/healthz"   # 中继进程活着
 curl -sS "$D/v1/models" -H "Authorization: Bearer $K" | head -c 300
 ```
 
 服务器侧：
 
 ```bash
-sudo cat /etc/nginx/conf.d/cnb-ai-upstream.conf     # 当前指向的子域名
-sudo journalctl -u cnb-register -n 20 --no-pager    # 注册流水
-sudo journalctl -u cnb-imgsanitize -n 20 --no-pager # 中继流水
-tail -n 20 /var/log/cnb-ai-watchdog.log             # 自愈流水
+sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json list
+sudo journalctl -u cnb-register -n 20 --no-pager    # 注册流水（含 account=）
+sudo journalctl -u cnb-imgsanitize -n 20 --no-pager # 中继流水（accounts loaded / 未知 key）
+tail -n 20 /var/log/cnb-ai-watchdog.log             # 逐账号自愈流水
 sudo systemctl is-active nginx cnb-register cnb-imgsanitize
 ```
 
-## 第 1 层：`/health` 不通
+## 注册表
 
-`/health` 走直连路径，只说明 nginx 是否存活。
+`/etc/cnb-ai/config/accounts.json` 是唯一事实源；中继按 mtime 热加载。
+
+| 检查 | 命令 / 期望 |
+|---|---|
+| 文件存在且 root 600 | `sudo ls -l /etc/cnb-ai/config/accounts.json` |
+| 结构合法 | `sudo python3 /usr/local/bin/cnb_accounts.py --path ... list` 无报错 |
+| 每个账号有 upstream | 上面的 `list` 里 `upstream=` 不是 `-` |
+| 中继已加载 | `journalctl -u cnb-imgsanitize` 有 `accounts loaded: N account(s): ...` |
+| 中继拒绝加载 | 有 `accounts unusable: <原因>` → 按原因改，改完自动重读 |
+
+常见原因：文件是 `0644`（install 会改 600）、手工编辑时 JSON 语法错、
+`upstream` 写成完整 URL（只能是 `<id>-<port>.cnb.run`）、两个账号共用同一个 `reg_token`。
+
+## 整层：所有 Key 都不通
 
 | 检查 | 命令 |
 |---|---|
 | nginx 状态 | `systemctl is-active nginx` |
 | 配置合法性 | `nginx -t` |
+| 中继状态 | `systemctl is-active cnb-imgsanitize cnb-register` |
+| 中继自检 | `curl -s http://127.0.0.1:9004/healthz` |
 | 证书有效期 | `openssl s_client -connect <域名>:443 -servername <域名> </dev/null \| openssl x509 -noout -dates` |
 | DNS | `dig +short <域名>` |
-| 端口监听 | `ss -lntp \| grep ':443'` |
+| 端口监听 | `ss -lntp \| grep -E ':(443|9003|9004)'` |
 
-## 第 2 层：`/v1/models` 异常
+502 且日志 `no resolver defined`：这是**旧版单账号 vhost** 的残留（它用变量 upstream）。
+多账号版 vhost 不含 `$cnb_ai_upstream`，按 README 重新渲染 vhost 即可。
 
-**401**：先绕开中转端直接问工作区，区分是密钥问题还是链路问题。
-
-```bash
-curl -sS "https://<当前子域名>-9001.cnb.run/v1/models" -H "Authorization: Bearer $K"
-```
-
-直连 200、经域名 401 → `map` 指向旧子域名（旧地址会 302 到登录页）。手动重注册：
+## 单账号 401
 
 ```bash
-curl -sS -X POST https://<域名>/ops/register \
-  -H "X-Reg-Token: $(grep -m1 '^REG_TOKEN=' /root/.cnb/register.env | cut -d= -f2)" \
-  -H 'Content-Type: application/json' \
-  -d '{"uri":"https://<当前子域名>-9001.cnb.run"}'
-# 期望 {"ok": true, "switched": true, ...}
+# 直接问该账号的工作区，绕开中继，区分是 Key 问题还是链路问题
+curl -sS "https://<该账号当前 business_id>-9001.cnb.run/v1/models" -H "Authorization: Bearer $K"
 ```
 
-**503 `upstream_unavailable`**：nginx 把 302/502/503/504 统一转成可重试 503，通常表示工作区正在回收/启动，等 30–90 秒。
+- 直连 `200`，经域名 `401` → Key 不在注册表（或注册表里是另一个账号的摘要）。
+  用 `cnb_accounts.py list` 确认账号在册，再核对 `proxy.yml` 的 `PROXY_KEY`。
+  核对方法（只打印摘要，不打印 Key）：
 
-**502 且日志 `no resolver defined`**：vhost 丢了 `resolver`（常见于 certbot 续期改写）。
+  ```bash
+  printf '%s' "$K" | sha256sum        # 应等于 list 里该账号的 key_sha256
+  ```
 
-```bash
-grep -c 'resolver' /etc/nginx/sites-available/<域名>       # ≥1
-grep -c 'cnb_ai_upstream' /etc/nginx/sites-available/<域名> # ≥2
-sudo nginx -t && sudo systemctl reload nginx
-```
+- 直连也 `401` → 工作区自己的 `PROXY_KEY` 与客户端 Key 不一致：改该账号私密仓库后重启工作区。
+- 直连 `302` → 该账号的工作区正在回收/已换代；等重注册（cron ≤5 分钟、看门狗 ≤1 分钟）。
 
-## 第 3 层：工作区没在跑
+## 单账号 502/503
 
-```bash
-curl -sS "https://api.cnb.cool/workspace/list?slug=<org>/<repo>" \
-  -H "Authorization: Bearer <CNB 个人令牌>" | head -c 500
-```
+| 现象 | 含义 | 处理 |
+|---|---|---|
+| `503 upstream_unavailable`，`Retry-After: 10` | 中继层：该账号 `upstream` 为空（还没注册过） | 看该账号的 cron / `journalctl -u cnb-register` |
+| `503`，且 workspace/list 显示 `closed` | 该账号工作区没在跑 | 看门狗会 start（10 分钟冷却）；也可页面点「云开发」 |
+| `503`，workspace/list 显示 `running` 但直连不健康 | 工作区假死 | 看门狗在 `FAKEDEATH_THRESHOLD` 次失败后停/起该工作区 |
+| 该账号 `502`、`journalctl -u cnb-imgsanitize` 有 `upstream unavailable account=<id>` | 中继到工作区的 TLS/TCP 失败 | 先 `dig` 该 `business_id` 子域名；DNS 正常则等重注册 |
 
-全 `stopped` → 页面点「云开发」，或等 cron（≤5 分钟）/ 看门狗（≤1 分钟）。长期 `starting` → 看该次构建日志。
+**只有出问题的账号会被重启**：看门狗按账号记 `fail_count.<id>` / `last_start.<id>` /
+`last_fakedeath.<id>`，其它账号的状态文件不受影响。
 
 ## 第 4 层：补全被拒
 
@@ -98,14 +129,15 @@ curl -sS "https://api.cnb.cool/workspace/list?slug=<org>/<repo>" \
 
 | 响应 | 含义 | 处理 |
 |---|---|---|
-| `400` `11128` | 渠道校验，指纹未被中和 | 确认 `/v1/chat/completions` 指向 `cnb_imgsanitize`，而非直连上游 |
+| `400` `11128` | 渠道校验，指纹未被中和 | 确认 vhost 把 `/v1/chat/completions` 指向 `cnb_imgsanitize` |
 | `400` `11133` | 工具配对不完整 | 中继已尝试修复并重试一次；仍失败说明修复未改变配对，检查客户端历史 |
+| `401 invalid api key`（中继层） | Key 不在注册表 | 见「单账号 401」 |
 | `413` HTML | 有别的 nginx 层加了 `client_max_body_size`（本仓库 vhost 为 `0`） | 找出并去掉那一层的上限 |
 | `413` `remote URL images cannot be resized` | 请求里是远端 URL 图片，中继不能下载/压缩 | 改用内联 base64 附件，或缩短会话历史 |
 | `413` `limit 10.00MB` | 网关硬上限 | 减少图片、压缩会话历史 |
-| `403` `MODEL_NOT_IN_LIST` | 该模型对账号不可用 | `/v1/models` 不是权限校验，换模型或确认权限 |
-| `503` `relay_busy` | 中继内存或图片处理并发打满 | 降低并发，或调大 `CNB_RELAY_BODY_BUFFER_BYTES` |
-| `401` 「invalid api key」且域名刚变过 | 旧子域名的回收期响应 | 看 `/var/log/cnb-ai-watchdog.log` 最近一条 `REGISTER`，等重注册或手动重注册 |
+| `403` `MODEL_NOT_IN_LIST` | 该模型对**这个账号**不可用 | `/v1/models` 不是权限校验，换模型或确认该账号权限 |
+| `503` `relay_busy` | 中继内存或图片处理并发打满（全域名共享） | 降低并发，或调大 `CNB_RELAY_BODY_BUFFER_BYTES` |
+| `429` 补全 | 该账号上游限流 | 换账号（换 Key）或等待 |
 
 ## 第 5 层：流式异常
 
@@ -120,34 +152,28 @@ curl -sN https://<域名>/v1/chat/completions -H "Authorization: Bearer $K" \
 
 ## 主动验证自愈
 
-```bash
-sudo cp /etc/nginx/conf.d/cnb-ai-upstream.conf /tmp/map.bak
-sudo sed -i 's/[a-z0-9]*-9001/deadrot0-9001/' /etc/nginx/conf.d/cnb-ai-upstream.conf
-sudo nginx -t && sudo systemctl reload nginx
-watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/health"
-# 恢复后
-sudo cat /etc/nginx/conf.d/cnb-ai-upstream.conf && rm -f /tmp/map.bak
-```
+见 [DEPLOYMENT §6](DEPLOYMENT.md#6-验收双账号--主动打断自愈)：改坏**一个**账号的
+upstream，确认它自己恢复、另一个账号全程 `200`。
 
 ## 紧急处置
 
 | 场景 | 动作 |
 |---|---|
-| 新部署的中继有问题 | `systemctl stop cnb-imgsanitize`，并把 `/v1/chat/completions` 临时改回直连（功能降级但可用） |
-| 怀疑 `PROXY_KEY` 泄露 | 立即轮换，客户端先换 |
-| 怀疑 `REG_TOKEN` 泄露 | 轮换并重启 `cnb-register`，确认 `map` 指向自己的子域名 |
-| 完全重建 | 重新执行 `sudo ./install.sh --domain <域名> --yes`（幂等） |
+| 新部署的中继有问题 | `systemctl stop cnb-imgsanitize`；此时所有 Key 都不通，恢复旧版本后 `systemctl start` |
+| 怀疑某账号 `PROXY_KEY` 泄露 | 按 DEPLOYMENT §7 **只轮换该账号**，其它账号不受影响 |
+| 怀疑某账号 `REG_TOKEN` 泄露 | 给该账号 `--reg-token <新值>` 并重启 `cnb-register`；核对该账号 upstream 是否为自家工作区 |
+| 注册表被改坏 | 用 `/root/.cnb/key.<id>` + `put-account` 重建该账号；中继会热加载 |
+| 完全重建 | 重新执行 `sudo ./install.sh --domain <域名> --yes`（幂等，注册表保留） |
 
 ## 常规体检与证书
 
-证书续期可能被 `certbot --nginx` 改坏 vhost（`resolver` / `location /` 被还原），
+证书续期可能被 `certbot --nginx` 改坏 vhost（relay location 被还原），
 域名几小时后才失效且没有明显线索。每次续期后复查：
 
 ```bash
 sudo certbot renew --dry-run
-grep -c 'resolver' /etc/nginx/sites-available/<域名>            # ≥ 1
-grep -c 'cnb_ai_upstream' /etc/nginx/sites-available/<域名>     # ≥ 2
-test -f /etc/nginx/conf.d/cnb-ai-upstream.conf && echo map-ok
+grep -c 'cnb_imgsanitize' /etc/nginx/sites-available/<域名>       # ≥ 2
+grep -c '\$cnb_ai_upstream' /etc/nginx/sites-available/<域名>     # = 0
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
@@ -163,10 +189,10 @@ echo | openssl s_client -connect <域名>:443 -servername <域名> 2>/dev/null \
 | 路径 | 内容 |
 |---|---|
 | `/var/log/nginx/access.log` | 状态码（`302`/`503` 增多即上游异常） |
-| `/var/log/nginx/error.log` | resolver、握手失败 |
-| `journalctl -u cnb-register` | 注册候选与切换结果 |
-| `journalctl -u cnb-imgsanitize` | 指纹中和、图片压缩、配对修复重试 |
-| `/var/log/cnb-ai-watchdog.log` | 探活、重注册、受控停机 |
-| `/var/lib/cnb-ai-watchdog/` | 失败计数、冷却时间、锁 |
+| `/var/log/nginx/error.log` | 握手失败、上游连接错误 |
+| `journalctl -u cnb-register` | 每个账号的注册候选与切换结果（带 `account=`） |
+| `journalctl -u cnb-imgsanitize` | 注册表加载、未知 Key 拒绝、指纹中和、图片压缩、配对修复重试 |
+| `/var/log/cnb-ai-watchdog.log` | 逐账号探活、重注册、受控停机 |
+| `/var/lib/cnb-ai-watchdog/` | `fail_count.<id>`、`last_start.<id>`、`last_fakedeath.<id>`、锁 |
 
-中继日志不记录提示词正文，仅计数与字节数。
+中继日志不记录提示词正文，也不记录 Key；只记录账号 id、计数与字节数。
