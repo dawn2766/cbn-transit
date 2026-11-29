@@ -728,6 +728,60 @@ class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
             upstream.server_close()
             thread.join()
 
+    def test_message_post_chunked_body_reaches_the_workspace_intact(self):
+        received = []
+        lock = threading.Lock()
+
+        class CapturingUpstream(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                content = self.rfile.read(length) if length else b''
+                with lock:
+                    received.append((self.path, content))
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(('127.0.0.1', 0), CapturingUpstream)
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        base = 'http://127.0.0.1:%d' % upstream.server_port
+        raw = b'{"model":"m","messages":[{"role":"user","content":"hi"}]}'
+        try:
+            with (registry_upstream(base),
+                  mock.patch.object(relay, 'body_limit', return_value=4096),
+                  mock.patch.dict(relay.CONF, {'body_buffer_bytes': 4096})):
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
+                conn.putrequest('POST', '/v1/messages')
+                conn.putheader('Content-Type', 'application/json')
+                conn.putheader('Authorization', 'Bearer %s' % TEST_KEY)
+                conn.putheader('Transfer-Encoding', 'chunked')
+                conn.endheaders()
+                for start in range(0, len(raw), 16):
+                    chunk = raw[start:start + 16]
+                    conn.send(('%x\r\n' % len(chunk)).encode('ascii') + chunk + b'\r\n')
+                conn.send(b'0\r\n\r\n')
+                resp = conn.getresponse()
+                status, payload = resp.status, resp.read()
+                conn.close()
+            # A chunked Anthropic POST must arrive at the workspace byte-exact;
+            # forwarding an empty body turned it into a misleading success.
+            self.assertEqual((status, payload), (200, b'{"ok":true}'))
+            self.assertEqual(received, [('/v1/messages', raw)])
+            self.assertEqual(relay._body_buffers.used, 0)
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+            thread.join()
+
     def test_http_chunked_body_over_budget_is_413_without_upstream_replay(self):
         received = []
 
@@ -1060,7 +1114,7 @@ class UpstreamPoolTests(unittest.TestCase):
         self.assertIs(pool.take(self.KEY), second)
         self.assertIsNone(pool.take(self.KEY))
 
-    def test_take_closes_expired_and_mismatched_entries(self):
+    def test_take_closes_expired_entries_and_keeps_other_origins(self):
         # A fake clock keeps this deterministic (time.monotonic() on Windows
         # only ticks every ~15 ms, so a real sleep would be flaky).
         clock = [1000.0]
@@ -1073,11 +1127,31 @@ class UpstreamPoolTests(unittest.TestCase):
             self.assertEqual(expired.closed, 1)
             self.assertEqual(pool.idle_count(), 0)
 
+            # Another origin's idle connection is not this key's, and taking one
+            # origin's connection must not evict an unrelated account's socket:
+            # a global pool made every alternating-account request pay a fresh
+            # TCP+TLS handshake.
             other = _FakeConnection()
-            pool.give(('https', 'other.cnb.run', 443), other)
+            other_key = ('https', 'other.cnb.run', 443)
+            pool.give(other_key, other)
             self.assertIsNone(pool.take(self.KEY))
-            self.assertEqual(other.closed, 1)
-            self.assertEqual(pool.idle_count(), 0)
+            self.assertEqual(other.closed, 0)
+            self.assertEqual(pool.idle_count(), 1)
+            self.assertIs(pool.take(other_key), other)
+
+    def test_pool_keeps_one_idle_connection_per_active_account(self):
+        pool = relay._UpstreamPool()
+        keys = [('https', 'a.cnb.run', 443), ('https', 'b.cnb.run', 443)]
+        for key in keys:
+            pool.give(key, _FakeConnection())
+        hits = 0
+        for _ in range(6):
+            for key in keys:
+                hits += pool.take(key) is not None
+                pool.give(key, _FakeConnection())
+        # Alternating accounts would score 0 with a single global bucket.
+        self.assertGreaterEqual(hits, 10)
+        self.assertEqual(pool.idle_count(), len(keys))
 
     def test_give_caps_idle_entries_at_pool_max_idle(self):
         pool = relay._UpstreamPool()
@@ -1086,9 +1160,16 @@ class UpstreamPoolTests(unittest.TestCase):
             pool.give(self.KEY, connection)
         self.assertEqual(relay._POOL_MAX_IDLE, 4)
         self.assertEqual(pool.idle_count(), relay._POOL_MAX_IDLE)
-        self.assertEqual(connections[-1].closed, 1)
-        self.assertEqual([c.closed for c in connections[:-1]],
+        # The oldest entry of that origin gives way to the newcomer.
+        self.assertEqual(connections[0].closed, 1)
+        self.assertEqual([c.closed for c in connections[1:]],
                          [0] * relay._POOL_MAX_IDLE)
+
+    def test_pool_remembers_a_bounded_number_of_origins(self):
+        pool = relay._UpstreamPool(max_origins=3)
+        for index in range(10):
+            pool.give(('https', 'host%d.cnb.run' % index, 443), _FakeConnection())
+        self.assertLessEqual(pool.idle_count(), 3 * relay._POOL_MAX_IDLE)
 
     def test_clear_empties_the_pool_and_closes_every_connection(self):
         pool = relay._UpstreamPool()

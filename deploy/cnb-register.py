@@ -43,11 +43,22 @@ _health_opener = urllib.request.build_opener(
 
 
 def read_registry():
-    """Current registry, or an empty one when the file does not exist yet."""
-    try:
-        return cnb_accounts.load(CONF['accounts'])
-    except cnb_accounts.RegistryError:
-        return {'version': cnb_accounts.VERSION, 'accounts': {}}
+    """Current registry, or an empty one when the file does not exist yet.
+
+    A registry that exists but cannot be read or validated is never reported as
+    empty: treat "missing" and "unusable" as different conditions, because
+    `seed_primary()` writes what it reads back, and collapsing a corrupt file to
+    `{}` would make that write erase every account. Callers answer `None` with a
+    503 instead of guessing.
+    """
+    if os.path.exists(CONF['accounts']):
+        try:
+            return cnb_accounts.load(CONF['accounts'])
+        except cnb_accounts.RegistryError as exc:
+            print('register: registry unusable (%s); refusing to treat it as empty' % exc,
+                  file=sys.stderr)
+            return None
+    return {'version': cnb_accounts.VERSION, 'accounts': {}}
 
 
 def candidate_healthy(host):
@@ -75,6 +86,8 @@ def register(token, business_id, port):
     the previous or the new upstream, never a partial document.
     """
     doc = read_registry()
+    if doc is None:
+        return 503, {'ok': False, 'error': 'account registry is unusable'}
     account_id = cnb_accounts.account_for_token(doc, token)
     if account_id is None:
         return None
@@ -109,6 +122,13 @@ def seed_primary():
     if not token:
         return
     doc = read_registry()
+    # This function writes back whatever it reads. An unreadable registry must
+    # stop the seeding entirely: writing the one adopted account over a file that
+    # merely failed to parse would erase the other accounts irrecoverably.
+    if doc is None:
+        print('register: registry is present but unusable; not seeding primary',
+              file=sys.stderr)
+        return
     if any(entry['reg_token'] == token for entry in doc['accounts'].values()):
         return
     try:
@@ -148,6 +168,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         doc = read_registry()
+        if doc is None:
+            return self.reply(503, {'ok': False, 'error': 'account registry is unusable'})
         account_id = cnb_accounts.account_for_token(doc, self.token())
         if account_id is None:
             return self.reply(403, {'ok': False, 'error': 'bad token'})

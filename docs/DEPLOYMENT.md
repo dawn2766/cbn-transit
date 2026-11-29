@@ -221,6 +221,11 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 | `REGISTER_HEALTH_TIMEOUT` | `5` | cnb-register.py | 候选工作区 `/health` 探测超时（秒） |
 | `REGISTER_READ_TIMEOUT` | `10` | cnb-register.py | 读请求体超时（秒） |
 | `FIXED_URL`、`CNB_ACCOUNTS_FILE` | 见模板 | watchdog | 必填项；缺任一项直接 `exit 78`，不探测 |
+
+> **注册表损坏时不会被当成空文件。** `cnb-register.py` 只在文件**不存在**时按空注册表
+> 处理并在启动时导入 `primary`；文件存在但解析/校验失败时，它拒绝改写，
+> `/ops/register` 与 `GET /` 返回 `503 account registry is unusable`。手工改坏注册表
+> （少个逗号、端口写错）不会再顺带删掉其它账号的 Key 摘要与令牌。
 | `FAKEDEATH_STOP_WAIT` | `5` | watchdog | stop 与 start 之间的等待（秒） |
 | `CNB_API`、`WATCHDOG_LOG`、`WATCHDOG_STATE_DIR`、`PYTHON` | 见模板 | watchdog | 平台基址、日志、状态目录、解释器 |
 

@@ -120,6 +120,58 @@ class CandidateHealthTests(unittest.TestCase):
         self.assertFalse(self.check(200, b'{"status":"down"}'))
 
 
+class SeedPrimaryTests(RegistryMixin):
+    """Adopting a pre-multi-account deployment must never erase other accounts."""
+
+    def seed_files(self, tmpdir):
+        env_file = Path(tmpdir) / 'register.env'
+        key_file = Path(tmpdir) / 'client-key'
+        env_file.write_text('REG_TOKEN=%s\n' % ('c' * 48), encoding='utf-8')
+        key_file.write_text('sk-adopted-client-key\n', encoding='utf-8')
+        patcher = patch.dict(reg.CONF, {'env_file': str(env_file),
+                                        'seed_key_file': str(key_file)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_unreadable_registry_is_never_treated_as_empty(self):
+        # The file exists but a hand-edit broke it. Reading it as "no accounts"
+        # and writing the adopted account back would delete every other account.
+        broken = '{ not valid json'
+        self.path.write_text(broken, encoding='utf-8')
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.seed_files(tmpdir)
+            reg.seed_primary()
+        self.assertEqual(self.path.read_text(encoding='utf-8'), broken)
+
+    def test_invalid_entry_does_not_let_seeding_overwrite_the_registry(self):
+        document = registry_doc()
+        document['accounts']['second']['port'] = 70000  # out of range => unreadable
+        original = json.dumps(document)
+        self.path.write_text(original, encoding='utf-8')
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.seed_files(tmpdir)
+            reg.seed_primary()
+        self.assertEqual(self.path.read_text(encoding='utf-8'), original)
+
+    def test_missing_registry_still_adopts_primary(self):
+        self.path.unlink()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.seed_files(tmpdir)
+            reg.seed_primary()
+        stored = json.loads(self.path.read_text(encoding='utf-8'))['accounts']
+        self.assertEqual(sorted(stored), ['primary'])
+        self.assertEqual(stored['primary']['reg_token'], 'c' * 48)
+
+    def test_register_reports_unusable_registry_instead_of_writing(self):
+        broken = '{ not valid json'
+        self.path.write_text(broken, encoding='utf-8')
+        self.healthy(True)
+        status, result = reg.register(TOKEN_ONE, 'one', 9001)
+        self.assertEqual(status, 503)
+        self.assertFalse(result['ok'])
+        self.assertEqual(self.path.read_text(encoding='utf-8'), broken)
+
+
 class AuthorizationTests(RegistryMixin):
     """X-Reg-Token must resolve to an account and never raise out of the handler."""
 

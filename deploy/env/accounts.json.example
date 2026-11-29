@@ -1,4 +1,4 @@
-# /etc/cnb-ai/accounts.json  --  chmod 600, root only
+# /etc/cnb-ai/config/accounts.json  --  chmod 600, root only
 #
 # TEMPLATE. The live file is written by cnb-register.py (workspace
 # self-registration) and by `cnb_accounts.py put-account`. Never commit the live

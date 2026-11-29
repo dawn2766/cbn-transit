@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Per-account registry shared by the relay, the registration service and the watchdog.
 
-`/etc/cnb-ai/accounts.json` (root, mode 0600) is the single source of truth for
+`/etc/cnb-ai/config/accounts.json` (root, mode 0600) is the single source of truth for
 multi-account routing:
 
     {"version": 1,
@@ -32,7 +32,7 @@ import re
 import sys
 import tempfile
 
-DEFAULT_PATH = '/etc/cnb-ai/accounts.json'
+DEFAULT_PATH = '/etc/cnb-ai/config/accounts.json'
 VERSION = 1
 
 # A registered upstream is the workspace's CNB port-proxy host: <business_id>-<port>.cnb.run
@@ -118,6 +118,7 @@ def validate(doc):
     if not isinstance(accounts, dict):
         raise RegistryError('registry must carry an "accounts" object')
     seen_token = {}
+    seen_key = {}
     for account_id, entry in accounts.items():
         _account_id(account_id, 'registry')
         _account = account_doc(account_id,
@@ -133,6 +134,15 @@ def validate(doc):
                 raise RegistryError('accounts %r and %r share one reg_token'
                                     % (seen_token[token], account_id))
             seen_token[token] = account_id
+        # A client key selects exactly one account. Two accounts sharing a digest
+        # would make one of them unreachable through the relay's key index while
+        # still passing validation, so refuse it here where an operator sees it.
+        digest = _account['key_sha256']
+        if digest:
+            if digest in seen_key:
+                raise RegistryError('accounts %r and %r share one client key'
+                                    % (seen_key[digest], account_id))
+            seen_key[digest] = account_id
     return doc
 
 

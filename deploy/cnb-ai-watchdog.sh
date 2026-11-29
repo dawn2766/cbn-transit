@@ -2,7 +2,7 @@
 # cnb-ai-watchdog.sh - external self-healing watchdog for every CNB account's relay.
 #
 # Runs from root crontab every minute. For each account in
-# /etc/cnb-ai/accounts.json that has a repo and a personal token configured:
+# /etc/cnb-ai/config/accounts.json that has a repo and a personal token configured:
 #   1. Probe the account's registered upstream directly (its /health).
 #   2. If the workspace is running, re-register it (POST /ops/register with the
 #      account's own REG_TOKEN) so the relay follows the current business_id.
@@ -41,7 +41,7 @@ export PATH
 LOG="${WATCHDOG_LOG:-/var/log/cnb-ai-watchdog.log}"
 STATE_DIR="${WATCHDOG_STATE_DIR:-/var/lib/cnb-ai-watchdog}"
 FIXED="${FIXED_URL:-}"
-ACCOUNTS="${CNB_ACCOUNTS_FILE:-/etc/cnb-ai/accounts.json}"
+ACCOUNTS="${CNB_ACCOUNTS_FILE:-/etc/cnb-ai/config/accounts.json}"
 API="${CNB_API:-https://api.cnb.cool}"
 PYTHON="${PYTHON:-python3}"
 

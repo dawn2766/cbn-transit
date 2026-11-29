@@ -358,9 +358,11 @@ def neutralize_client_fingerprints(doc):
 
 
 def _needs_images(body):
-    # Escaped JSON strings may hide the spelling; parse those too. Most text
-    # requests retain the existing byte-exact, no-JSON-parse path.
-    return b'image_url' in body or bytes((92, 117)) in body
+    # Escaped JSON strings may hide the spelling, so look for the escape form of
+    # an ASCII character too. Only the \u00XX range can spell ASCII, which keeps
+    # ordinary non-ASCII prose (CJK, emoji, accented text in \u4f60 form) on the
+    # byte-exact no-parse path instead of forcing every such body through JSON.
+    return b'image_url' in body or b'\\u00' in body
 
 
 def prepare_client_body(body, reservation, limit):
@@ -497,6 +499,7 @@ def is_stale_auth(payload):
 # the next response. Every other path closes it.
 # ---------------------------------------------------------------------------
 _POOL_MAX_IDLE = 4
+_POOL_MAX_IDLE_ORIGINS = 8
 _POOL_IDLE_TTL = 30.0
 
 
@@ -508,13 +511,22 @@ def _close_quietly(conn):
 
 
 class _UpstreamPool:
-    """Idle HTTP(S) connections keyed by (scheme, host, port)."""
+    """Idle HTTP(S) connections, kept per (scheme, host, port).
 
-    def __init__(self, max_idle=_POOL_MAX_IDLE, ttl=_POOL_IDLE_TTL):
+    One global list would evict every other account's socket as soon as requests
+    alternate between accounts, so a multi-account relay would pay a fresh TCP
+    plus TLS handshake on essentially every request. Entries are therefore pooled
+    per origin, with a small per-origin budget and a cap on how many origins are
+    remembered so the pool stays bounded.
+    """
+
+    def __init__(self, max_idle=_POOL_MAX_IDLE, ttl=_POOL_IDLE_TTL,
+                 max_origins=_POOL_MAX_IDLE_ORIGINS):
         self._lock = threading.Lock()
-        self._idle = []
+        self._idle = {}  # origin key -> list of {'conn', 'at'}, oldest first
         self._max_idle = max_idle
         self._ttl = ttl
+        self._max_origins = max_origins
 
     def take(self, key):
         """Remove and return an idle connection for key (oldest first), else None.
@@ -527,35 +539,52 @@ class _UpstreamPool:
         expired = []
         chosen = None
         with self._lock:
-            kept = []
-            for entry in self._idle:
-                if entry['key'] != key or entry['at'] < cutoff:
-                    expired.append(entry)
-                elif chosen is None:
-                    chosen = entry
+            bucket = self._idle.get(key)
+            if bucket:
+                kept = []
+                for entry in bucket:
+                    if entry['at'] < cutoff:
+                        expired.append(entry)
+                    elif chosen is None:
+                        chosen = entry
+                    else:
+                        kept.append(entry)
+                if kept:
+                    self._idle[key] = kept
                 else:
-                    kept.append(entry)
-            self._idle = kept
+                    self._idle.pop(key, None)
         for entry in expired:
             _close_quietly(entry['conn'])
         return chosen['conn'] if chosen else None
 
     def give(self, key, conn):
+        dropped = []
         with self._lock:
-            if len(self._idle) < self._max_idle:
-                self._idle.append({'key': key, 'conn': conn, 'at': time.monotonic()})
-                return
-        _close_quietly(conn)
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) >= self._max_idle:
+                # Full for this origin: drop the oldest instead of the newcomer,
+                # then trim the number of remembered origins (least recently used).
+                dropped.append(bucket.pop(0))
+            bucket.append({'key': key, 'conn': conn, 'at': time.monotonic()})
+            while len(self._idle) > self._max_origins:
+                oldest = min(self._idle, key=lambda k: self._idle[k][-1]['at'])
+                if oldest == key:
+                    break
+                dropped.extend(self._idle.pop(oldest))
+        for entry in dropped:
+            _close_quietly(entry['conn'])
+        return
 
     def clear(self):
         with self._lock:
-            idle, self._idle = self._idle, []
-        for entry in idle:
-            _close_quietly(entry['conn'])
+            idle, self._idle = self._idle, {}
+        for bucket in idle.values():
+            for entry in bucket:
+                _close_quietly(entry['conn'])
 
     def idle_count(self):
         with self._lock:
-            return len(self._idle)
+            return sum(len(bucket) for bucket in self._idle.values())
 
 
 _pool = _UpstreamPool()
@@ -742,20 +771,47 @@ class Handler(BaseHTTPRequestHandler):
                    if self.headers.get(key)}
         body = b''
         if method == 'POST':
-            try:
-                length = int(self.headers.get('Content-Length', '0') or 0)
-            except ValueError:
-                return self._json_error(400, 'invalid Content-Length')
-            if length < 0 or length > CONF['body_buffer_bytes']:
-                return self._json_error(413, 'request exceeds current server capacity; ' + _REDUCE,
-                                        CONF['body_buffer_bytes'])
-            if length:
+            # The forwarding path keeps bodies byte-exact, so it must reject
+            # framing it cannot preserve rather than silently forwarding an empty
+            # body: a chunked Anthropic request would otherwise reach the
+            # workspace as `{}` and be answered with a misleading success.
+            if self.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+                return self._json_error(415, 'compressed request bodies are not supported')
+            transfer = self.headers.get('Transfer-Encoding', '').lower()
+            if transfer not in ('', 'chunked') or (transfer and self.headers.get('Content-Length') is not None):
+                return self._json_error(400, 'unsupported request framing')
+            if transfer:
                 try:
-                    body = self.rfile.read(length)
+                    reservation = _body_buffers.reserve(1)
+                except BodyBufferBusy:
+                    return self._busy()
+                try:
+                    body = self._read_chunked(CONF['body_buffer_bytes'], reservation)
+                except BodyBufferLimit as exc:
+                    return self._json_error(413, str(exc), exc.limit)
+                except BodyBufferBusy:
+                    return self._busy()
                 except (OSError, socket.timeout):
                     return self._json_error(408, 'request body read timed out')
-                if len(body) != length:
-                    return self._json_error(400, 'incomplete request body')
+                except ValueError as exc:
+                    return self._json_error(400, str(exc))
+                finally:
+                    reservation.release()
+            else:
+                try:
+                    length = int(self.headers.get('Content-Length', '0') or 0)
+                except ValueError:
+                    return self._json_error(400, 'invalid Content-Length')
+                if length < 0 or length > CONF['body_buffer_bytes']:
+                    return self._json_error(413, 'request exceeds current server capacity; ' + _REDUCE,
+                                            CONF['body_buffer_bytes'])
+                if length:
+                    try:
+                        body = self.rfile.read(length)
+                    except (OSError, socket.timeout):
+                        return self._json_error(408, 'request body read timed out')
+                    if len(body) != length:
+                        return self._json_error(400, 'incomplete request body')
         response = open_upstream(base + self.path, body, headers, method=method)
         if response is None:
             note('upstream unavailable account=%s path=%s' % (account_id, self.path))

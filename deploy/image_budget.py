@@ -377,14 +377,22 @@ def _select_images(images, measured, ceiling):
     """Mandatory guards first, then highest byte saving per decoded pixel.
 
     `remaining` is the byte gap to the ceiling. A mandatory image is one a guard
-    forces through the codec regardless of the body size (unreadable header, out
+    forces through the codec regardless of the size gap (unreadable header, out
     of geometry budget, or larger than PER_IMAGE_BYTES on its own); those guards
     are what keep a request admissible at all, so they apply even when the body
     is currently under the ceiling. Optional images only help close a gap.
+
+    The per-image size cap is the exception: an image over PER_IMAGE_BYTES is
+    only a problem when the body is already over the ceiling, because a request
+    that fits is admissible whatever one part weighs. Forcing it there re-encoded
+    (and lossily rewrote) every ordinary >1 MiB screenshot on every turn while the
+    request sat far below the gateway budget.
     """
+    over_ceiling = measured >= ceiling
     inline = [image for image in images if not image.removed and image.offset]
     mandatory = [image for image in inline if image.size is None
-                 or _over_dimensions(image.size) or image.raw_bytes > PER_IMAGE_BYTES]
+                 or _over_dimensions(image.size)
+                 or (over_ceiling and image.raw_bytes > PER_IMAGE_BYTES)]
     optional = [image for image in inline if image not in mandatory and image.raw_bytes > MIN_IMAGE_BYTES]
     optional.sort(key=lambda image: (-image.raw_bytes / max(1, image.size[0] * image.size[1]), image.ordinal))
     jobs = []

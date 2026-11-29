@@ -122,6 +122,16 @@ class AccountRegistryTests(unittest.TestCase):
         self.assertEqual(sorted(cnb_accounts.load(self.path)['accounts']), ['alpha'])
 
     def test_malformed_documents_are_rejected(self):
+        shared_key = {'version': 1, 'accounts': {
+            'alpha': cnb_accounts.account_doc('alpha', key=KEY_A, reg_token=TOKEN_A,
+                                              upstream=HOST_A, repo='org/alpha'),
+            'beta': cnb_accounts.account_doc('beta', key=KEY_A, reg_token=TOKEN_B,
+                                             upstream=HOST_B, repo='org/beta')}}
+        shared_token = {'version': 1, 'accounts': {
+            'alpha': cnb_accounts.account_doc('alpha', key=KEY_A, reg_token=TOKEN_A,
+                                              upstream=HOST_A, repo='org/alpha'),
+            'beta': cnb_accounts.account_doc('beta', key=KEY_B, reg_token=TOKEN_A,
+                                             upstream=HOST_B, repo='org/beta')}}
         cases = {
             'missing accounts': {'version': 1},
             'accounts not a dict': {'version': 1, 'accounts': []},
@@ -136,6 +146,10 @@ class AccountRegistryTests(unittest.TestCase):
                 'a': dict(doc()['accounts']['alpha'], repo='no-slash')}},
             'bad id': {'version': 1, 'accounts': {
                 'Bad Id': doc()['accounts']['alpha']}},
+            # One client key must select exactly one account; two accounts sharing
+            # a digest left one of them unreachable through the relay's key index.
+            'shared client key': shared_key,
+            'shared reg token': shared_token,
         }
         for name, document in cases.items():
             with self.subTest(name=name), self.assertRaises(cnb_accounts.RegistryError):
