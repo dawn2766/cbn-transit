@@ -16,7 +16,10 @@ No network, no credentials: bodies are synthetic and the transport is patched.
 import importlib.util
 import io
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -372,6 +375,80 @@ class PoolRegistryTests(unittest.TestCase):
             self.assertEqual(cnb_accounts.main(
                 ['--path', self.path, 'rotate-pool', '--id', 'gamma',
                  '--state', self.state]), 2)
+
+
+class PoolModuleResolutionTests(unittest.TestCase):
+    """The CLI must load the installed cnb_pool, not a stale copy beside itself.
+
+    Python puts a script's own directory first on sys.path, so a copy of
+    cnb_pool.py dropped next to /usr/local/bin/cnb_accounts.py wins the plain
+    `import cnb_pool`. An upgrade that refreshed only /opt/cnb-imgre then leaves
+    every pool verb reading last release's module -- which is how `show-pool`
+    raised AttributeError on `state_epoch` exactly when it was being used to
+    explain a month-boundary reset.
+
+    The CLI is run as a real process rather than imported: the shadowing only
+    happens for a script executed by path (`python3 /usr/local/bin/x.py`), and
+    `spec_from_file_location` does not reproduce it.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        # A directory holding a deliberately stale cnb_pool, standing in for the
+        # copy that used to sit beside the CLI.
+        self.stale_dir = root / 'bin'
+        self.stale_dir.mkdir()
+        (self.stale_dir / 'cnb_pool.py').write_text(
+            'def load_state(path=None):\n    return ""\n'
+            'def save_state(active, path=None):\n    return True\n',
+            encoding='utf-8')
+        # The installed directory holds the real one.
+        self.install_dir = root / 'opt'
+        self.install_dir.mkdir()
+        (self.install_dir / 'cnb_pool.py').write_text(
+            (DEPLOY / 'cnb_pool.py').read_text(encoding='utf-8'), encoding='utf-8')
+        shutil.copy(DEPLOY / 'cnb_accounts.py', self.stale_dir / 'cnb_accounts.py')
+        self.registry = root / 'accounts.json'
+        cnb_accounts.dump(str(self.registry), doc())
+
+    def _run(self, *args):
+        """Run the shadowed CLI as its own process; (returncode, output)."""
+        environment = dict(os.environ, CNB_POOL_HOME=str(self.install_dir))
+        result = subprocess.run(
+            [sys.executable, str(self.stale_dir / 'cnb_accounts.py'),
+             '--path', str(self.registry)] + list(args),
+            capture_output=True, text=True, env=environment)
+        return result.returncode, result.stdout + result.stderr
+
+    def test_the_installed_module_wins_over_a_copy_beside_the_cli(self):
+        state = self.tmp.name + '/state.json'
+        code, output = self._run('rotate-pool', '--id', 'alpha', '--state', state)
+        self.assertEqual(code, 0, output)
+        # The stale copy cannot write an epoch; the installed module must have
+        # been the one to write this file.
+        self.assertEqual(json.loads(Path(state).read_text(encoding='utf-8'))['epoch'],
+                         cnb_pool.current_month())
+
+    def test_show_pool_reports_the_month_even_when_the_cursor_expired(self):
+        state = Path(self.tmp.name) / 'state.json'
+        state.write_text(json.dumps({'version': 1, 'active': 'beta',
+                                     'epoch': '1999-01'}), encoding='utf-8')
+        code, output = self._run('show-pool', '--state', str(state))
+        # This is the verb that died with AttributeError on state_epoch: it reads
+        # the cursor's month to explain why the pointer is back at the head.
+        self.assertEqual(code, 0, output)
+        self.assertIn('1999-01', output)
+        self.assertIn('alpha', output)
+
+    def test_a_half_upgraded_install_names_the_missing_function(self):
+        (self.install_dir / 'cnb_pool.py').write_text(
+            'def load_state(path=None):\n    return ""\n', encoding='utf-8')
+        code, output = self._run('show-pool', '--state', self.tmp.name + '/absent.json')
+        self.assertEqual(code, 2, output)
+        self.assertIn('state_epoch', output)
+        self.assertIn('install.sh', output)
 
 
 class PoolRoutingTests(PoolStateMixin):

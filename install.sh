@@ -91,9 +91,13 @@ else
   chmod 600 "$ACCOUNTS"
   echo "kept existing account registry at $ACCOUNTS"
 fi
-# The CLI must be importable/executable on its own; the services import the same
-# module from /opt/cnb-imgre through the unit's PYTHONPATH.
+# The CLI must be executable on its own; the services import the same module
+# from /opt/cnb-imgre through the unit's PYTHONPATH. Do not copy cnb_pool.py
+# beside it: Python puts the running script's directory first on sys.path, so a
+# second copy would shadow the installed module and an upgrade that forgot to
+# refresh it would turn `show-pool` into an AttributeError.
 install -m 755 "$SRC_DIR/deploy/cnb_accounts.py" /usr/local/bin/cnb_accounts.py
+rm -f /usr/local/bin/cnb_pool.py
 # Upgrading from the single-account layout: that copy is no longer the one the
 # unit runs, and a stale second copy only invites editing the wrong file.
 rm -f /usr/local/bin/cnb-register.py

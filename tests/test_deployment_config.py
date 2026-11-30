@@ -160,5 +160,42 @@ class BootstrapScriptTests(unittest.TestCase):
         self.assertIn('for id in $CHAIN; do', self.source)
 
 
+class PoolModuleResolutionTests(unittest.TestCase):
+    """The CLI and the relay must load the same `cnb_pool` module.
+
+    `cnb_accounts.py` is installed twice: into /opt/cnb-imgre beside cnb_pool.py,
+    and as /usr/local/bin/cnb_accounts.py with no siblings. Python puts the
+    running script's directory first on sys.path, so a second cnb_pool.py dropped
+    beside the CLI silently shadows the installed one -- and an upgrade that
+    refreshed only /opt/cnb-imgre then makes every pool verb read the old module.
+    That happened in the field: `show-pool` raised AttributeError on state_epoch
+    exactly when it was being used to explain a month-boundary reset.
+    """
+
+    def setUp(self):
+        self.install = (REPO / 'install.sh').read_text(encoding='utf-8')
+        self.cli = (REPO / 'deploy' / 'cnb_accounts.py').read_text(encoding='utf-8')
+
+    def test_the_installer_never_places_a_second_pool_module(self):
+        copies = re.findall(r'^\s*install\b[^\n]*?cnb_pool\.py[^\n]*?(/\S+)\s*$',
+                            self.install, re.MULTILINE)
+        self.assertEqual(copies, ['/opt/cnb-imgre/cnb_pool.py'],
+                         'cnb_pool.py must be installed in exactly one place')
+        # ...and an existing stray copy beside the CLI is removed on upgrade.
+        self.assertRegex(self.install, r'(?m)^rm -f /usr/local/bin/cnb_pool\.py$')
+
+    def test_the_cli_prefers_the_installed_module_over_its_own_directory(self):
+        # The lookup names the install directory explicitly instead of relying on
+        # sys.path order, which the script's own directory always wins.
+        self.assertIn('/opt/cnb-imgre', self.cli)
+        self.assertIn('CNB_POOL_HOME', self.cli)
+
+    def test_a_version_mismatch_is_reported_not_raised_later(self):
+        # Every cursor function the verbs call is checked once, up front, so a
+        # half-upgraded install names the problem instead of failing mid-report.
+        for name in ('current_month', 'load_state', 'save_state', 'state_epoch'):
+            self.assertIn("'%s'" % name, self.cli)
+
+
 if __name__ == '__main__':
     unittest.main()

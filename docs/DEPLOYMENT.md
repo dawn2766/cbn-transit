@@ -229,6 +229,7 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 |---|---|---|---|
 | `CNB_ACCOUNTS_FILE` | `/etc/cnb-ai/config/accounts.json` | 中继、注册服务、看门狗 | 账号注册表（systemd 已固定） |
 | `CNB_POOL_STATE_FILE` | `/etc/cnb-ai/config/pool-state.json` | 中继 | 积分池指针（systemd 已固定） |
+| `CNB_POOL_HOME` | `/opt/cnb-imgre` | CLI | `cnb_pool.py` 所在目录（非标准安装布局才需要） |
 | `CNB_QUOTA_ERRCODES` | 空（内置 `402`） | `cnb_pool.py` | 追加「额度用尽」的 errcode，逗号分隔 |
 | `CNB_RELAY_BODY_BUFFER_BYTES` | `536870912` | imgsanitize.py | 中继共享原始请求体预算 |
 | `REGISTER_ENV_FILE` | `/root/.cnb/register.env` | cnb-register.py | 仅升级时导入 `primary` 用 |

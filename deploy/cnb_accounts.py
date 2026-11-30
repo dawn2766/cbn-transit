@@ -40,6 +40,7 @@ offline.
 import argparse
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import re
@@ -413,22 +414,82 @@ def _pool_state_path(args):
     return args.state or _pool_mod().DEFAULT_STATE_PATH
 
 
-def _pool_mod():
-    """Import `cnb_pool`, which ships beside this module.
+# Where the installer puts the service modules. The systemd units put it on
+# PYTHONPATH; the CLI is also installed to /usr/local/bin and runs with no
+# PYTHONPATH, so it is named explicitly here. CNB_POOL_HOME overrides it for a
+# non-standard layout.
+POOL_HOME = os.environ.get('CNB_POOL_HOME', '/opt/cnb-imgre')
 
-    The CLI is installed both in /opt/cnb-imgre (on the service's PYTHONPATH) and
-    as /usr/local/bin/cnb_accounts.py (run directly, with no PYTHONPATH), so the
-    sibling directory is added explicitly rather than assumed.
+# The cursor API the CLI verbs rely on, checked once per process when the module
+# is resolved, so a half-upgraded install names what is missing.
+POOL_API = ('current_month', 'load_state', 'save_state', 'state_epoch')
+_POOL_MODULE = None
+
+
+def _load_pool_from(directory):
+    """Import cnb_pool from one directory by path, or return None."""
+    path = os.path.join(directory, 'cnb_pool.py')
+    if not os.path.isfile(path):
+        return None
+    # Reuse an already-imported module only when it is this exact file, so a
+    # patched attribute stays visible here without letting a copy from somewhere
+    # else on sys.path stand in for the installed one.
+    loaded = sys.modules.get('cnb_pool')
+    if loaded is not None and getattr(loaded, '__file__', None) and \
+            os.path.abspath(loaded.__file__) == os.path.abspath(path):
+        return loaded
+    spec = importlib.util.spec_from_file_location('_cnb_pool_by_path', path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _check_pool(module, source):
+    """Refuse a module that predates the cursor API, naming what is missing."""
+    missing = [name for name in POOL_API if not hasattr(module, name)]
+    if missing:
+        raise RegistryError('cnb_pool from %s is missing %s(); the CLI and the '
+                            'installed module are different versions (run install.sh)'
+                            % (source, ', '.join(missing)))
+    return module
+
+
+def _pool_mod():
+    """The `cnb_pool` module that matches this file's version.
+
+    This module is installed twice: into /opt/cnb-imgre beside `cnb_pool.py`, and
+    as /usr/local/bin/cnb_accounts.py, which has no siblings. A copy of
+    `cnb_pool.py` beside the second one is a separate file that an upgrade can
+    forget to refresh, and because Python puts the running script's directory
+    first on `sys.path`, that stale copy silently wins a plain `import cnb_pool`.
+    A module without the cursor API then makes `show-pool` fail with
+    `module 'cnb_pool' has no attribute 'state_epoch'` -- exactly when someone is
+    asking it why the pointer went back to the head at the month boundary.
+    So the installed directory is resolved explicitly, and a module missing the
+    cursor API is reported as a broken install instead of surfacing mid-report.
     """
+    global _POOL_MODULE
+    if _POOL_MODULE is not None:
+        return _POOL_MODULE
+    here = os.path.dirname(os.path.abspath(__file__))
+    # The installed directory is authoritative. If it holds cnb_pool.py at all,
+    # that file must be the right one: falling back to a copy beside this script
+    # after finding a stale module in the install directory would hide a
+    # half-finished upgrade instead of reporting it.
+    for directory in (POOL_HOME, here):
+        module = _load_pool_from(directory)
+        if module is not None:
+            _POOL_MODULE = _check_pool(module, directory)
+            return _POOL_MODULE
     try:
         import cnb_pool
-        return cnb_pool
     except ImportError:
-        here = os.path.dirname(os.path.abspath(__file__))
-        if here not in sys.path:
-            sys.path.insert(0, here)
-        import cnb_pool
-        return cnb_pool
+        raise RegistryError('cannot import cnb_pool; expected %s (or CNB_POOL_HOME) to '
+                            'hold it (run install.sh)' % POOL_HOME)
+    _POOL_MODULE = _check_pool(cnb_pool, 'sys.path')
+    return _POOL_MODULE
 
 
 def _put_pool(args):

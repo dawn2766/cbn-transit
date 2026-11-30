@@ -226,6 +226,11 @@ CNB 的免费额度是 **500 credits/月**，每个自然月边界清零且不�
 | `/pool/state` 的 `active` 在月初变回链头 | 正常：`epoch` 过期 |
 | 手写 `pool-state.json` 后行为不符预期 | 缺 `epoch` 时按文件修改时间判月；用 `rotate-pool` 写，不要手写 |
 | `rotate-pool` 之后仍有旧行为 | 检查 `CNB_POOL_STATE_FILE` 指向的文件与 CLI `--state` 是否是同一个 |
+| `show-pool` 报 `module 'cnb_pool' has no attribute ...` | 半升级：CLI 与 `/opt/cnb-imgre/cnb_pool.py` 版本不一致。重跑 `install.sh` |
+
+`cnb_pool.py` **只装一份**，在 `/opt/cnb-imgre`。CLI 从那里读，不再依赖 `sys.path`
+顺序；`/usr/local/bin` 下若出现同名副本会被 `install.sh` 删除，因为它会抢在正确
+模块前面被导入，让所有池子命令读到上一版模块。
 
 ### 手动调整
 
