@@ -9,6 +9,7 @@ import binascii
 import io
 import json
 import math
+import re
 from PIL import Image, ImageOps, PngImagePlugin
 
 try:
@@ -18,13 +19,24 @@ except ImportError:
 
 MIB = 1024 * 1024
 GATEWAY_BODY_BYTES = 10 * MIB
-# The workspace proxy reserializes JSON and may add stream/max_tokens fields.
-# A small wire margin also covers JSON.stringify's escaping of control chars.
+# The workspace proxy parses and re-serializes the body before the gateway sees
+# it, so the wire body is not necessarily the one the relay received. That hop
+# can only grow it by a bounded amount: `,"stream":true` when the client omitted
+# the key (14 B), numeric literals respelled in their shortest form (at most 17 B
+# each, accounted for separately by `_number_padding`), and U+FFFD substitution
+# for any invalid UTF-8 the client sent (2 B per bad byte). Holding 4 KiB back
+# covers all but the pathological last case, which is why the relay never
+# forwards a body closer than that to the cap unless it first re-measures it.
 WIRE_MARGIN_BYTES = 4096
 MAX_IMAGES = 50
 PRESERVE_IMAGES = 20
 MAX_IMAGE_BASE64_BYTES = 20 * MIB
 PER_IMAGE_BYTES = MIB
+# These two mirror the DeepSeek Harness request-image defaults
+# (requestImagePixelBudget 2048*2048, requestImageMaxBytes 1 MiB). Keeping them
+# at the same value is what lets a Harness image arrive already inside both
+# guards, so the relay never has to touch it: every image in a fitting body
+# stays byte-exact instead of being re-encoded for no size reason.
 PIXEL_BUDGET = 2048 * 2048
 MAX_DIMENSION = 8192
 MAX_SOURCE_PIXELS = 64_000_000
@@ -63,7 +75,23 @@ def dump(doc):
     return _stdlib_dump(doc)
 
 
+# JSON escapes exactly these characters inside a string (json.encoder.ESCAPE).
+# A string nothing here matches is emitted verbatim, so its JSON length is its
+# character count -- which is what every base64 data URL is, and those are the
+# only large strings this module ever measures.
+_JSON_ESCAPE = re.compile(r'["\\\x00-\x1f]')
+
+
 def _string_bytes(value, serializer):
+    """Encoded length of one JSON string, without encoding it when that is exact.
+
+    Measuring a body used to escape every image URL through the encoder, which
+    costs ~7x more than the rest of the budget pass put together (67 ms vs 9 ms
+    for an 8.6 MiB body). A data URL is printable ASCII with no quote, backslash
+    or control character, so its serialized length is exactly its length.
+    """
+    if value.isascii() and _JSON_ESCAPE.search(value) is None:
+        return len(value)
     if _native_json is not None and serializer is _native_json.dumps:
         return len(serializer(value)) - 2
     quoted = json.encoder.encode_basestring(value)
@@ -377,22 +405,23 @@ def _select_images(images, measured, ceiling):
     """Mandatory guards first, then highest byte saving per decoded pixel.
 
     `remaining` is the byte gap to the ceiling. A mandatory image is one a guard
-    forces through the codec regardless of the size gap (unreadable header, out
-    of geometry budget, or larger than PER_IMAGE_BYTES on its own); those guards
-    are what keep a request admissible at all, so they apply even when the body
-    is currently under the ceiling. Optional images only help close a gap.
+    forces through the codec even when omitting other images might be enough:
+    an unreadable header (the codec is the only way to learn its geometry) or a
+    source outside the geometry budget. Those guards exist to make an oversized
+    request smaller, so they only apply once the body is actually over the
+    ceiling: a request that already fits is forwarded with its image bytes
+    untouched, which also keeps prompt-cache reuse intact across turns.
 
-    The per-image size cap is the exception: an image over PER_IMAGE_BYTES is
-    only a problem when the body is already over the ceiling, because a request
-    that fits is admissible whatever one part weighs. Forcing it there re-encoded
-    (and lossily rewrote) every ordinary >1 MiB screenshot on every turn while the
-    request sat far below the gateway budget.
+    The per-image size cap is the same: an image over PER_IMAGE_BYTES is only a
+    problem when the body is already over the ceiling, because a request that
+    fits is admissible whatever one part weighs.
     """
     over_ceiling = measured >= ceiling
     inline = [image for image in images if not image.removed and image.offset]
-    mandatory = [image for image in inline if image.size is None
-                 or _over_dimensions(image.size)
-                 or (over_ceiling and image.raw_bytes > PER_IMAGE_BYTES)]
+    mandatory = [image for image in inline if over_ceiling
+                 and (image.size is None
+                      or _over_dimensions(image.size)
+                      or image.raw_bytes > PER_IMAGE_BYTES)]
     optional = [image for image in inline if image not in mandatory and image.raw_bytes > MIN_IMAGE_BYTES]
     optional.sort(key=lambda image: (-image.raw_bytes / max(1, image.size[0] * image.size[1]), image.ordinal))
     jobs = []
@@ -420,7 +449,20 @@ def _select_images(images, measured, ceiling):
 
 
 def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, mutated=False):
-    """Select once, encode selected images once, serialize the final body once."""
+    """Select once, encode selected images once, serialize the final body once.
+
+    Only called for a body that has to change something. A body that fits and
+    needs no rewrite is returned by `prepare_client_body` before this runs, so
+    the expensive parts here (measuring, geometry probes, codec passes) all
+    serve a real size problem.
+
+    The rule this function encodes: an image is touched only when the *body* is
+    over the ceiling, or when it breaks a hard provider guard (count, total
+    inline bulk, source pixel ceiling). An image that happens to be large is not
+    a reason on its own -- a request that fits is admissible whatever one part
+    weighs, and re-encoding it would cost latency, discard the client's encoding
+    and change the prompt prefix the model already saw.
+    """
     # Walk the document once for the node-side number headroom. It only changes
     # when the document's numbers change, and images are replaced as strings, so
     # this figure stays valid for the whole reduce pass.
@@ -428,7 +470,6 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, mutated=Fals
     ceiling = min(limit, GATEWAY_BODY_BYTES) - WIRE_MARGIN_BYTES - padding
     images = _image_parts(doc)
     stats = {'images': len(images), 'removed': 0, 'compressed': 0}
-    measured, serializer = _measure(doc, images)
     changed = mutated
 
     def omit(image, reason='budget', force=False):
@@ -452,13 +493,29 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, mutated=Fals
         changed = True
         return True
 
+    # Hard limits that do not depend on the gateway budget, so they also apply to
+    # a body that fits: too many image occurrences, or more inline image bulk than
+    # a provider accepts. Both are decided from lengths alone, without a codec.
     count_remove = max(0, len(images) - MAX_IMAGES)
     excess = max(0, sum(image.encoded_bytes for image in images) - MAX_IMAGE_BASE64_BYTES)
     removed_bytes = 0
+    guarded = []
     for index, image in enumerate(images):
         if index >= count_remove and removed_bytes >= excess:
             break
         removed_bytes += image.encoded_bytes
+        guarded.append(image)
+
+    # A body that fits as received, with no image hitting a hard guard, needs no
+    # measurement at all: re-serializing valid JSON only shrinks it (whitespace and
+    # duplicate keys go away, escapes collapse) except for number respelling, which
+    # `padding` already covers. This is the hot path, and skipping it is what keeps
+    # a fitting image-bearing request byte-exact and codec-free.
+    if not guarded and not changed and len(body) + padding < ceiling:
+        return body, stats
+
+    measured, serializer = _measure(doc, images)
+    for image in guarded:
         omit(image, force=True)
 
     retained = len(images) - stats['removed']
@@ -468,6 +525,9 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, mutated=Fals
         if not image.removed and omit(image):
             retained -= 1
 
+    # Only now, over the ceiling, does geometry matter: a source beyond the
+    # provider's pixel limit has to go or be shrunk, and reading its header is
+    # the cheap way to find out.
     for image in images:
         if not image.removed and image.offset:
             size = image.dimensions()

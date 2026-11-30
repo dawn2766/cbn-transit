@@ -273,9 +273,8 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
         self.assertEqual(relay._body_buffers.used, 0)
 
     def test_body_above_fingerprint_parse_bound_is_byte_exact(self):
-        # The bound guards the fingerprint scan only. Use a fingerprint body
-        # without images: an image-bearing body is parsed anyway on purpose
-        # (its image has to be budgeted), which would not prove the bound.
+        # The bound guards the fingerprint scan only, so the body is still walked
+        # (for images, here none) but its bytes must reach the workspace intact.
         body = relay._dump({'model': 'deepseek-v4.1-flash', 'messages': [
             {'role': 'system', 'content': 'You are an AI agent powered by DeepSeek Harness.'}]})
         reservation = relay._body_buffers.reserve(len(body))
@@ -283,19 +282,44 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
             sent, changed, stats = relay.prepare_client_body(body, reservation, relay.GATEWAY_BODY_BYTES)
         self.assertIs(sent, body)
         self.assertEqual(changed, 0)
-        self.assertIsNone(stats)
+        self.assertEqual(stats, {'images': 0, 'removed': 0, 'compressed': 0})
         reservation.release()
         self.assertEqual(relay._body_buffers.used, 0)
 
-    def test_prepare_client_body_reports_image_stats(self):
+    def test_prepare_client_body_leaves_a_fitting_image_body_byte_exact(self):
+        # A body that already fits the gateway must reach the workspace with its
+        # image bytes untouched: no parse, no measurement, no re-encode. Anything
+        # else costs latency and changes bytes the model already saw, which breaks
+        # prompt-cache reuse on every later turn of the same conversation.
         body = relay._dump({'model': 'm', 'messages': [
             {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': TINY_PNG}}]}]})
         reservation = relay._body_buffers.reserve(len(body))
         sent, changed, stats = relay.prepare_client_body(body, reservation, relay.GATEWAY_BODY_BYTES)
         self.assertIs(sent, body)
         self.assertEqual(changed, 0)
-        self.assertEqual(stats, {'images': 1, 'removed': 0, 'compressed': 0})
+        self.assertIsNone(stats)
         reservation.release()
+        self.assertEqual(relay._body_buffers.used, 0)
+
+    def test_prepare_client_body_budgets_an_image_body_over_the_ceiling(self):
+        # The same shape, made large enough that the image pass has to run: the
+        # stats then report what it did. Both bounds are lowered together, since a
+        # body comfortably under the gateway cap is provably forwardable as-is.
+        url, _ = _big_jpeg_url()
+        body = relay._dump({'model': 'm', 'messages': [
+            {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': url}}]}]})
+        self.assertGreater(len(body), 100 * 1024, 'fixture must exceed the ceiling used below')
+        reservation = relay._body_buffers.reserve(len(body))
+        try:
+            with (mock.patch.object(image_budget, 'GATEWAY_BODY_BYTES', 100 * 1024),
+                  mock.patch.object(relay, '_NO_PARSE_BYTES', 20 * 1024)):
+                sent, changed, stats = relay.prepare_client_body(body, reservation, 100 * 1024)
+        finally:
+            reservation.release()
+        self.assertNotEqual(sent, body)
+        self.assertEqual(changed, 0)
+        self.assertEqual(stats, {'images': 1, 'removed': 0, 'compressed': 1})
+        self.assertLess(len(sent), len(body))
         self.assertEqual(relay._body_buffers.used, 0)
 
     def test_refusal_detection_requires_400_and_top_level_code(self):
@@ -881,6 +905,13 @@ def _parts(doc):
     return parts
 
 
+def _gif_url():
+    """A one-frame GIF: valid, small, and invisible to the header probe."""
+    buffer = io.BytesIO()
+    Image.new('RGB', (80, 60), (20, 90, 140)).save(buffer, format='GIF')
+    return 'data:image/gif;base64,' + base64.b64encode(buffer.getvalue()).decode('ascii')
+
+
 def _doc_with_images(*urls):
     return {'model': 'm', 'messages': [{'role': 'user', 'content': [
         {'type': 'image_url', 'image_url': {'url': url}} for url in urls]}]}
@@ -901,6 +932,62 @@ class ImageBudgetTests(RelayStateMixin, unittest.TestCase):
         body, sent, stats = self.reduce(doc)
         self.assertIs(sent, body)
         self.assertEqual(stats, {'images': 1, 'removed': 0, 'compressed': 0})
+
+    def test_fitting_body_never_runs_the_codec(self):
+        # The behaviour this pins: a body that already fits is not re-encoded.
+        # A codec pass is observable through the reservation it grows, so a zero
+        # high-water mark proves none ran -- and it holds even for images the
+        # header probe cannot read (here: a GIF, which has no header parser).
+        url = _gif_url()
+        doc = _doc_with_images(url)
+        body = image_budget.dump(doc)
+        reservation = relay._body_buffers.reserve(1)
+        before = reservation.size
+        try:
+            sent, stats = image_budget.reduce_images(doc, body, reservation, image_budget.GATEWAY_BODY_BYTES)
+            self.assertEqual(reservation.size, before, 'no codec scratch may be reserved')
+        finally:
+            reservation.release()
+        self.assertIs(sent, body)
+        self.assertEqual(stats, {'images': 1, 'removed': 0, 'compressed': 0})
+
+    def test_mandatory_image_count_guard_still_runs_without_a_size_problem(self):
+        # A body far below the cap but holding more images than a provider takes
+        # must still be trimmed; that guard is not about the gateway budget.
+        doc = _doc_with_images(*([TINY_PNG] * (image_budget.MAX_IMAGES + 3)))
+        body, sent, stats = self.reduce(doc)
+        self.assertLess(len(body), image_budget.GATEWAY_BODY_BYTES // 2)
+        self.assertEqual(stats['removed'], 3)
+
+    def test_mandatory_total_bulk_guard_still_runs_without_a_size_problem(self):
+        # The aggregate inline-image bound is checked even when the body itself
+        # fits, because it models a provider limit rather than the gateway's. It
+        # is unreachable at production values (20 MiB of inline images cannot fit
+        # in a 10 MiB body, see below), so the bound is lowered here to exercise
+        # the branch -- that is what must not silently disappear when a fitting
+        # body starts taking the skip path.
+        raw = b'\x89PNG\r\n\x1a\n' + b'x' * 40000
+        url = 'data:image/png;base64,' + base64.b64encode(raw).decode('ascii')
+        count = 8
+        doc = _doc_with_images(*([url] * count))
+        body = image_budget.dump(doc)
+        self.assertLess(len(body), image_budget.GATEWAY_BODY_BYTES)
+        reservation = relay._body_buffers.reserve(1)
+        try:
+            with mock.patch.object(image_budget, 'MAX_IMAGE_BASE64_BYTES', len(url) * 3):
+                sent, stats = image_budget.reduce_images(doc, body, reservation,
+                                                         image_budget.GATEWAY_BODY_BYTES)
+        finally:
+            reservation.release()
+        self.assertGreater(stats['removed'], 0)
+        self.assertLess(len(sent), len(body))
+
+    def test_inline_bulk_guard_cannot_fire_below_the_gateway_cap(self):
+        # Documents the production invariant: images are part of the body, so an
+        # inline-image bound larger than the gateway cap is only reachable by a
+        # request that is already being rejected for its size.
+        self.assertGreater(image_budget.MAX_IMAGE_BASE64_BYTES,
+                           image_budget.GATEWAY_BODY_BYTES)
 
     def test_body_over_ceiling_compresses_image_before_omitting(self):
         url, raw = _big_jpeg_url()
@@ -1000,12 +1087,12 @@ class ImageBudgetTests(RelayStateMixin, unittest.TestCase):
         self.assertLessEqual(len(sent), len(body), 'omission must never grow the body')
 
     def test_undecodable_image_is_named_as_unsupported_not_as_a_budget_cut(self):
-        # A placeholder is only worth it when it shrinks the body; when it does
-        # not, the image is kept and the upstream decides. When it does fit, the
-        # reason must say the format was undecodable rather than blaming the budget.
+        # A placeholder is only worth it when the body has to shrink. Make it
+        # oversized: the codec fails, and the reason must say the format was
+        # undecodable rather than blaming the budget.
         broken = 'data:image/jpeg;base64,' + base64.b64encode(b'X' * 400000).decode('ascii')
         doc = _doc_with_images(broken)
-        body, sent, stats = self.reduce(doc)
+        body, sent, stats = self.reduce(doc, 200 * 1024)
         self.assertEqual(stats['removed'], 1)
         self.assertLess(len(sent), len(body))
         placeholder = _parts(json.loads(sent))[0]['text']

@@ -37,7 +37,7 @@ $env:PYTHONIOENCODING='utf-8'; $env:PYTHONUTF8='1'
 | 文件 | 覆盖对象 |
 |---|---|
 | `test_accounts.py` | `deploy/cnb_accounts.py` 注册表格式（只存 Key 摘要、Token 唯一、非法文档拒绝）+ `deploy/imgsanitize.py` 多账号路由（Key→账号、未知 Key 在读书之前 401、未注册账号 503、前转仍是客户端自己的 Key、注册表损坏时 fail closed）+ `cnb-register.py` 账号隔离 |
-| `test_imgsanitize.py` | `deploy/imgsanitize.py`：指纹中和、字节级透传、11133 单次配对修复、准入与预算（413/503/408）、`_BodyBuffers` 记账、chunked 透传、401/302→503、5xx 不重放、8 路并发流释放预算；`deploy/image_budget.py`：10 MiB 网关预算的压缩/省略、`wire_size`/`_number_padding`、`MAX_IMAGES`；`_UpstreamPool` 与 `open_upstream` 连接复用 |
+| `test_imgsanitize.py` | `deploy/imgsanitize.py`：指纹中和、字节级透传、11133 单次配对修复、准入与预算（413/503/408）、`_BodyBuffers` 记账、chunked 透传、401/302→503、5xx 不重放、8 路并发流释放预算、装得下的请求体不跑编解码；`deploy/image_budget.py`：10 MiB 网关预算的压缩/省略、装得下即原样返回、强制上限（图片数/内联总量）仍生效、`wire_size`/`_number_padding`、`MAX_IMAGES`；`_UpstreamPool` 与 `open_upstream` 连接复用 |
 | `test_register.py` | `deploy/cnb-register.py`：按 Token 定位账号、只改自己账号、候选健康检查、未知 Token 不写盘、注册接口的读超时 |
 | `test_watchdog.py` | `deploy/cnb-ai-watchdog.sh`：用假的 `curl`/API 驱动 `fake_death`、`list_running_info`、`probe_url`、锁占用；注册表→账号行解析（缺 repo/token 的账号不被监视） |
 | `test_deployment_config.py` | `deploy/nginx/sites-available/ai.example.com`：所有 API 路径都进中继、不重试 POST、不缓冲 SSE、上传准入交给中继、保留 503 + Retry-After、上游 map 已移除 |

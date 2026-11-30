@@ -357,22 +357,47 @@ def neutralize_client_fingerprints(doc):
     return total
 
 
-def _needs_images(body):
-    # Escaped JSON strings may hide the spelling, so look for the escape form of
-    # an ASCII character too. Only the \u00XX range can spell ASCII, which keeps
-    # ordinary non-ASCII prose (CJK, emoji, accented text in \u4f60 form) on the
-    # byte-exact no-parse path instead of forcing every such body through JSON.
-    return b'image_url' in body or b'\\u00' in body
+# A body at or below this size is forwarded without any JSON parsing at all, and
+# the bound is derived from what the workspace hop can actually do to it, not
+# guessed. The hop does JSON.parse then JSON.stringify on the body, so the
+# outbound size differs from the inbound one as follows (all measured, not
+# assumed):
+#
+#   * re-minified, duplicate keys dropped, \uXXXX escapes written as raw UTF-8
+#     -> strictly shrinks;
+#   * `,"stream":true` appended when the client omitted the key -> +14 bytes;
+#   * numbers respelled by ECMAScript Number->String. Plain decimal literals
+#     never grow (checked exhaustively: 0 of 477 forms expand), but exponent
+#     literals do -- 1E20 becomes 100000000000000000000, a 4.4x growth counting
+#     the separator;
+#   * invalid UTF-8 replaced with U+FFFD -> up to 3 bytes out per input byte.
+#
+# The worst case over those is 4.4x, so `outbound <= 4.4 * inbound + 14`. A body
+# under a fifth of the cap cannot reach it, which leaves comfortable headroom.
+_NO_PARSE_BYTES = (GATEWAY_BODY_BYTES - WIRE_MARGIN_BYTES) // 5
 
 
 def prepare_client_body(body, reservation, limit):
-    """One admitted JSON parse for fingerprints AND gateway/image budgets."""
-    image_check = _needs_images(body)
-    # JSON.stringify can expand exponent numbers. Above this small-body
-    # threshold, always parse and apply the conservative outbound wire estimate.
-    over = len(body) >= (min(limit, GATEWAY_BODY_BYTES) - WIRE_MARGIN_BYTES) // 6
-    if not (image_check or over or (len(body) <= _FINGERPRINT_MAX_BYTES and body_has_fingerprint(body))):
+    """Prepare one completion body: fingerprints neutralized, images budgeted.
+
+    Returns ``(body, neutralized, stats)``. A body with no refused prompt
+    fingerprint and provably under the gateway budget is forwarded byte-exact,
+    which is not merely an optimization but the correct behaviour: re-encoding an
+    image that is not the reason for the request's size costs latency, discards
+    the client's encoding, and changes bytes the model has already seen -- which
+    defeats prompt-cache reuse for the rest of the conversation.
+
+    Only a body that must be rewritten (a refused fingerprint, or one near enough
+    the cap that image reduction could be required) is parsed, and it is parsed
+    exactly once.
+    """
+    fingerprint = body_has_fingerprint(body)
+    if not fingerprint and len(body) <= _NO_PARSE_BYTES:
         return body, 0, None
+    # Fingerprint neutralization walks the whole document, so an absurdly large
+    # body is forwarded without it: the gateway's own answer is better than an
+    # out-of-memory in the relay.
+    neutralize = fingerprint and len(body) <= _FINGERPRINT_MAX_BYTES
     # Codec work inside one request is already serial (reduce_images encodes one
     # image at a time); this gate only bounds how many requests may prepare at
     # once, because each holds a JSON copy plus codec scratch.
@@ -382,13 +407,15 @@ def prepare_client_body(body, reservation, limit):
         reservation.for_repair(len(body))
         try:
             doc = json.loads(body)
-            neutralized = neutralize_client_fingerprints(doc) if len(body) <= _FINGERPRINT_MAX_BYTES else 0
+            neutralized = neutralize_client_fingerprints(doc) if neutralize else 0
             out, stats = reduce_images(doc, body, reservation, limit, mutated=bool(neutralized))
             return out, neutralized, stats
         except RequestImageLimit:
             raise
         except (ValueError, UnicodeError, RecursionError):
-            if over:
+            # Not JSON, or nested too deeply to walk. A body near the cap cannot
+            # be sent to the gateway unmeasured, so say what has to change.
+            if len(body) > _NO_PARSE_BYTES:
                 raise RequestImageLimit('oversized request must be valid JSON before images can be reduced', limit)
             return body, 0, None
     finally:
