@@ -117,7 +117,7 @@ git log -p -- .cnb.yml | grep -E 'sk-[0-9a-f]{16,}' && echo "历史已泄露 →
 前置：一个可编辑 DNS 的域名、一台公网 VPS（443 对公网开放，供工作区回连注册），装有 `nginx`、`python3`、`pillow`。
 
 ```bash
-git clone https://github.com/<你的 GitHub 用户名>/cbn-transit.git && cd cbn-transit
+git clone https://github.com/dawn2766/cbn-transit.git && cd cbn-transit
 sudo ./install.sh --domain ai.example.com --email you@example.com
 ```
 
