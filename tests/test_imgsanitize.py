@@ -951,43 +951,71 @@ class ImageBudgetTests(RelayStateMixin, unittest.TestCase):
         self.assertIs(sent, body)
         self.assertEqual(stats, {'images': 1, 'removed': 0, 'compressed': 0})
 
-    def test_mandatory_image_count_guard_still_runs_without_a_size_problem(self):
-        # A body far below the cap but holding more images than a provider takes
-        # must still be trimmed; that guard is not about the gateway budget.
-        doc = _doc_with_images(*([TINY_PNG] * (image_budget.MAX_IMAGES + 3)))
-        body, sent, stats = self.reduce(doc)
-        self.assertLess(len(body), image_budget.GATEWAY_BODY_BYTES // 2)
-        self.assertEqual(stats['removed'], 3)
-
-    def test_mandatory_total_bulk_guard_still_runs_without_a_size_problem(self):
-        # The aggregate inline-image bound is checked even when the body itself
-        # fits, because it models a provider limit rather than the gateway's. It
-        # is unreachable at production values (20 MiB of inline images cannot fit
-        # in a 10 MiB body, see below), so the bound is lowered here to exercise
-        # the branch -- that is what must not silently disappear when a fitting
-        # body starts taking the skip path.
-        raw = b'\x89PNG\r\n\x1a\n' + b'x' * 40000
-        url = 'data:image/png;base64,' + base64.b64encode(raw).decode('ascii')
-        count = 8
-        doc = _doc_with_images(*([url] * count))
+    def test_many_images_are_forwarded_untouched_when_the_body_fits(self):
+        # The relay enforces the gateway's body cap only. A request far below it
+        # that happens to carry a lot of images is admissible exactly as sent:
+        # no count limit, no aggregate-image limit, no per-image limit.
+        count = 120
+        doc = _doc_with_images(*([TINY_PNG] * count))
         body = image_budget.dump(doc)
         self.assertLess(len(body), image_budget.GATEWAY_BODY_BYTES)
         reservation = relay._body_buffers.reserve(1)
         try:
-            with mock.patch.object(image_budget, 'MAX_IMAGE_BASE64_BYTES', len(url) * 3):
-                sent, stats = image_budget.reduce_images(doc, body, reservation,
-                                                         image_budget.GATEWAY_BODY_BYTES)
+            sent, stats = image_budget.reduce_images(doc, body, reservation,
+                                                     image_budget.GATEWAY_BODY_BYTES)
         finally:
             reservation.release()
-        self.assertGreater(stats['removed'], 0)
-        self.assertLess(len(sent), len(body))
+        self.assertIs(sent, body)
+        self.assertEqual(stats, {'images': count, 'removed': 0, 'compressed': 0})
 
-    def test_inline_bulk_guard_cannot_fire_below_the_gateway_cap(self):
-        # Documents the production invariant: images are part of the body, so an
-        # inline-image bound larger than the gateway cap is only reachable by a
-        # request that is already being rejected for its size.
-        self.assertGreater(image_budget.MAX_IMAGE_BASE64_BYTES,
-                           image_budget.GATEWAY_BODY_BYTES)
+    def test_large_aggregate_image_bulk_is_forwarded_when_the_body_fits(self):
+        # Same invariant for total inline-image bytes: only the body's own size
+        # against the cap matters, so a body that fits is forwarded even though
+        # its images together are far past any plausible per-provider aggregate.
+        raw = b'\x89PNG\r\n\x1a\n' + b'x' * 100000
+        url = 'data:image/png;base64,' + base64.b64encode(raw).decode('ascii')
+        doc = _doc_with_images(*([url] * 30))
+        body = image_budget.dump(doc)
+        self.assertLess(len(body), image_budget.GATEWAY_BODY_BYTES)
+        reservation = relay._body_buffers.reserve(1)
+        try:
+            sent, stats = image_budget.reduce_images(doc, body, reservation,
+                                                     image_budget.GATEWAY_BODY_BYTES)
+        finally:
+            reservation.release()
+        self.assertIs(sent, body)
+        self.assertEqual(stats['removed'], 0)
+        self.assertEqual(stats['compressed'], 0)
+
+    def test_fitting_body_with_an_unreadable_header_image_is_still_forwarded(self):
+        # Regression: `_select_images` ranked candidates by `image.size[...]`, and
+        # a fitting body whose image has no header parser (GIF) reached that sort
+        # with `size = None`, raising TypeError instead of forwarding the body.
+        # A fingerprint makes the body parse, which is exactly the real DSH shape.
+        buffer = io.BytesIO()
+        random.seed(7)
+        picture = Image.new('RGB', (700, 700))
+        picture.putdata([(random.randrange(256), random.randrange(256), random.randrange(256))
+                         for _ in range(700 * 700)])
+        picture.save(buffer, format='GIF')
+        raw = buffer.getvalue()
+        self.assertGreater(len(raw), image_budget.MIN_IMAGE_BYTES,
+                           'fixture must be big enough to be a re-encode candidate')
+        url = 'data:image/gif;base64,' + base64.b64encode(raw).decode('ascii')
+        body = relay._dump({'model': 'm', 'messages': [
+            {'role': 'system', 'content': 'You are an AI agent powered by DeepSeek Harness.'},
+            {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': url}}]}]})
+        self.assertLess(len(body), image_budget.GATEWAY_BODY_BYTES)
+        reservation = relay._body_buffers.reserve(1)
+        try:
+            sent, neutralized, stats = relay.prepare_client_body(
+                body, reservation, image_budget.GATEWAY_BODY_BYTES)
+        finally:
+            reservation.release()
+        self.assertEqual(neutralized, 1)
+        self.assertEqual(stats, {'images': 1, 'removed': 0, 'compressed': 0})
+        out_url = json.loads(sent)['messages'][1]['content'][0]['image_url']['url']
+        self.assertEqual(out_url, url)
 
     def test_body_over_ceiling_compresses_image_before_omitting(self):
         url, raw = _big_jpeg_url()
@@ -1064,25 +1092,38 @@ class ImageBudgetTests(RelayStateMixin, unittest.TestCase):
         self.assertEqual(caught.exception.limit, 8192)
         self.assertIn('non-removable content', str(caught.exception))
 
-    def test_max_images_excess_is_removed_oldest_first(self):
-        doc = _doc_with_images(*([TINY_PNG] * (image_budget.MAX_IMAGES + 5)))
-        body, sent, stats = self.reduce(doc)
-        self.assertEqual(stats['images'], image_budget.MAX_IMAGES + 5)
-        self.assertEqual(stats['removed'], 5)
-        self.assertEqual(stats['compressed'], 0)
+    def test_oversized_body_drops_oldest_images_first(self):
+        # No count limit applies to a fitting body, so the only way images are
+        # removed is a body that has to shrink: then the oldest occurrences go
+        # first, newest last.
+        doc = _doc_with_images(*([TINY_PNG] * 12))
+        body = image_budget.dump(doc)
+        # Squeeze the ceiling so a few images have to go, but not all of them.
+        limit = image_budget.WIRE_MARGIN_BYTES + (len(body) - len(TINY_PNG) * 4)
+        _, sent, stats = self.reduce(doc, limit)
+        self.assertEqual(stats['images'], 12)
+        self.assertGreater(stats['removed'], 0)
         parts = _parts(json.loads(sent))
-        self.assertEqual(sum(1 for part in parts if part['type'] == 'image_url'),
-                         image_budget.MAX_IMAGES)
-        self.assertEqual(sum(1 for part in parts if part['type'] == 'text'), 5)
-        for ordinal, part in enumerate(parts[:5], start=1):
-            self.assertIn('relay image #%d' % ordinal, part['text'])
+        kept = [part for part in parts if part['type'] == 'image_url']
+        self.assertEqual(len(kept), 12 - stats['removed'])
+        # Removal is oldest-first: the surviving images are the trailing ones.
+        self.assertEqual(kept[-1]['image_url']['url'], TINY_PNG)
+        self.assertLess(len(sent), limit)
 
     def test_omitting_a_tiny_image_never_grows_the_body(self):
-        # Regression: the placeholder used to be ~148 bytes, so removing ten 4x4
-        # PNGs (~95 bytes each) made the request *larger* than the input while
-        # reporting them as "omitted to fit the budget".
-        doc = _doc_with_images(*([TINY_PNG] * (image_budget.MAX_IMAGES + 10)))
-        body, sent, stats = self.reduce(doc)
+        # Regression: the placeholder used to be ~148 bytes, so removing a 4x4 PNG
+        # (~95 bytes) made the request *larger* than the input while reporting it
+        # as "omitted to fit the budget". The rollback keeps the invariant.
+        doc = _doc_with_images(*([TINY_PNG] * 40))
+        body = image_budget.dump(doc)
+        # A ceiling that forces some images out but still leaves room for the
+        # survivors, so the pass completes rather than giving up.
+        limit = image_budget.WIRE_MARGIN_BYTES + len(body) - len(TINY_PNG) * 20
+        reservation = relay._body_buffers.reserve(1)
+        try:
+            sent, stats = image_budget.reduce_images(doc, body, reservation, limit)
+        finally:
+            reservation.release()
         self.assertGreater(stats['removed'], 0)
         self.assertLessEqual(len(sent), len(body), 'omission must never grow the body')
 

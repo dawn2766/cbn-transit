@@ -28,19 +28,28 @@ GATEWAY_BODY_BYTES = 10 * MIB
 # covers all but the pathological last case, which is why the relay never
 # forwards a body closer than that to the cap unless it first re-measures it.
 WIRE_MARGIN_BYTES = 4096
-MAX_IMAGES = 50
-PRESERVE_IMAGES = 20
-MAX_IMAGE_BASE64_BYTES = 20 * MIB
+# The gateway's request-body cap is the only limit this relay enforces. It does
+# not mirror any per-image count, aggregate-image-bytes, pixel-count or dimension
+# limit, because the upstream provider does not impose ones that a body under the
+# cap could reach: a request that fits is admissible whatever its images weigh.
+#
+# What remains here is not a request limit but codec admission, so that reducing
+# an oversized request cannot exhaust the relay's own memory on a small host:
+# `MAX_SOURCE_PIXELS` bounds a decode surface, and `_encode_image` additionally
+# refuses to allocate beyond the request's reservation. Neither one rejects a
+# request that would otherwise be forwarded.
 PER_IMAGE_BYTES = MIB
-# These two mirror the DeepSeek Harness request-image defaults
-# (requestImagePixelBudget 2048*2048, requestImageMaxBytes 1 MiB). Keeping them
-# at the same value is what lets a Harness image arrive already inside both
-# guards, so the relay never has to touch it: every image in a fitting body
-# stays byte-exact instead of being re-encoded for no size reason.
+# The geometry a re-encode aims for, and the cap on a single decoded surface.
+# Both only shape output for a body already over the ceiling; no forwarding
+# decision depends on them.
 PIXEL_BUDGET = 2048 * 2048
 MAX_DIMENSION = 8192
 MAX_SOURCE_PIXELS = 64_000_000
 MIN_IMAGE_BYTES = 64 * 1024
+# Newest images kept before the budget starts dropping history by age. This is
+# purely a usefulness heuristic for an oversized request: when a body has to
+# shrink, the oldest screenshots are the least likely to still matter.
+PRESERVE_IMAGES = 20
 # Codec work runs serially. Pillow releases the GIL inside libjpeg but not
 # inside its own resize/encode paths, so a second worker on the relay's 2 vCPU
 # box measures slower than one (median 887 ms vs 869 ms) and with visibly wider
@@ -287,17 +296,10 @@ class _ImagePart:
         return None
 
 
-def _over_dimensions(size):
-    return size is not None and (size[0] * size[1] > PIXEL_BUDGET or max(size) > MAX_DIMENSION)
-
-
 def _output_plan(image, target_bytes, size, alpha=False, quantization=None):
     """Choose quality and geometry from headers/bytes; never trial-encode."""
     width, height = size
     pixels = width * height
-    if getattr(image, 'preserve_resolution', False):
-        scale = min(1.0, math.sqrt(PIXEL_BUDGET / max(1, pixels)), MAX_DIMENSION / max(size))
-        return (max(1, int(width * scale)), max(1, int(height * scale))), 80
     fraction = target_bytes / max(1, image.raw_bytes)
     quality = 70 if fraction >= 0.55 else 60
     if image.format == 'JPEG':
@@ -402,49 +404,40 @@ def _measure(doc, images):
 
 
 def _select_images(images, measured, ceiling):
-    """Mandatory guards first, then highest byte saving per decoded pixel.
+    """Order the images to re-encode, highest byte saving per decoded pixel first.
 
-    `remaining` is the byte gap to the ceiling. A mandatory image is one a guard
-    forces through the codec even when omitting other images might be enough:
-    an unreadable header (the codec is the only way to learn its geometry) or a
-    source outside the geometry budget. Those guards exist to make an oversized
-    request smaller, so they only apply once the body is actually over the
-    ceiling: a request that already fits is forwarded with its image bytes
-    untouched, which also keeps prompt-cache reuse intact across turns.
+    `remaining` is the byte gap to the ceiling. Only called for a body that is
+    over it, so every candidate is being compressed to close a real gap -- never
+    because it broke some per-image rule.
 
-    The per-image size cap is the same: an image over PER_IMAGE_BYTES is only a
-    problem when the body is already over the ceiling, because a request that
-    fits is admissible whatever one part weighs.
+    An image whose header could not be read (a format with no parser here, such
+    as GIF) has unknown geometry. It is still a candidate: the codec is the only
+    way to learn its size, and a re-encode may well be what closes the gap. It
+    simply cannot be ranked by bytes-per-pixel, so it is planned after the images
+    that can be ranked.
     """
-    over_ceiling = measured >= ceiling
     inline = [image for image in images if not image.removed and image.offset]
-    mandatory = [image for image in inline if over_ceiling
-                 and (image.size is None
-                      or _over_dimensions(image.size)
-                      or image.raw_bytes > PER_IMAGE_BYTES)]
-    optional = [image for image in inline if image not in mandatory and image.raw_bytes > MIN_IMAGE_BYTES]
-    optional.sort(key=lambda image: (-image.raw_bytes / max(1, image.size[0] * image.size[1]), image.ordinal))
+    optional = [image for image in inline if image.raw_bytes > MIN_IMAGE_BYTES]
+    optional.sort(key=lambda image: (image.size is None,
+                                     -image.raw_bytes / max(1, image.size[0] * image.size[1])
+                                     if image.size else 0,
+                                     image.ordinal))
     jobs = []
     remaining = max(0, measured - ceiling + 1)
-    planned = mandatory + optional
+    planned = optional
     for position, image in enumerate(planned):
-        required = image in mandatory
-        image.preserve_resolution = remaining <= 0 and image.raw_bytes <= PER_IMAGE_BYTES
-        if not required and remaining <= 0:
+        if remaining <= 0:
             break
-        if remaining > 0:
-            # Spread the missing bytes over the images not yet planned, so a
-            # small overage costs each image a small cut instead of asking the
-            # first one for a deep one. Never cut below 40% of the source.
-            share = remaining / max(1, len(planned) - position)
-            target = min(image.raw_bytes * 0.90,
-                         max(image.raw_bytes * 0.40, image.raw_bytes - share * 1.20))
-        else:
-            target = image.raw_bytes
+        # Spread the missing bytes over the images not yet planned, so a small
+        # overage costs each image a small cut instead of asking the first one for
+        # a deep one. Never cut below 40% of the source.
+        share = remaining / max(1, len(planned) - position)
+        target = min(image.raw_bytes * 0.90,
+                     max(image.raw_bytes * 0.40, image.raw_bytes - share * 1.20))
         target = max(MIN_IMAGE_BYTES, int(min(target, PER_IMAGE_BYTES)))
         predicted = min(image.raw_bytes, target * 0.90)
         remaining -= max(0, image.encoded_bytes - math.ceil(predicted / 3) * 4)
-        jobs.append((image, target, required))
+        jobs.append((image, target))
     return jobs
 
 
@@ -472,19 +465,19 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, mutated=Fals
     stats = {'images': len(images), 'removed': 0, 'compressed': 0}
     changed = mutated
 
-    def omit(image, reason='budget', force=False):
+    def omit(image, reason='budget'):
         """Swap the image for a text placeholder and update the running measure.
 
-        A soft omit is refused when the placeholder would not actually shrink the
-        serialized body: dropping an image must never make a request bigger than
-        the one it replaced. Hard guards (image count, total bytes, a pixel bomb)
-        pass force=True because their limit has to be honoured regardless.
+        Dropping an image must never make the request bigger than the one it
+        replaced, so a placeholder that would not actually shrink the body is
+        rolled back. Real placeholders are ~70 bytes, far below any image that
+        reaches this path, but the check keeps the invariant unconditional.
         """
         nonlocal changed, measured
         old_bytes = image.json_bytes
         image.omit(reason)
         new_bytes = len(serializer(image.part))
-        if not force and new_bytes >= old_bytes:
+        if new_bytes >= old_bytes:
             image.restore(serializer)
             return False
         image.json_bytes = new_bytes
@@ -493,31 +486,16 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, mutated=Fals
         changed = True
         return True
 
-    # Hard limits that do not depend on the gateway budget, so they also apply to
-    # a body that fits: too many image occurrences, or more inline image bulk than
-    # a provider accepts. Both are decided from lengths alone, without a codec.
-    count_remove = max(0, len(images) - MAX_IMAGES)
-    excess = max(0, sum(image.encoded_bytes for image in images) - MAX_IMAGE_BASE64_BYTES)
-    removed_bytes = 0
-    guarded = []
-    for index, image in enumerate(images):
-        if index >= count_remove and removed_bytes >= excess:
-            break
-        removed_bytes += image.encoded_bytes
-        guarded.append(image)
-
-    # A body that fits as received, with no image hitting a hard guard, needs no
-    # measurement at all: re-serializing valid JSON only shrinks it (whitespace and
-    # duplicate keys go away, escapes collapse) except for number respelling, which
-    # `padding` already covers. This is the hot path, and skipping it is what keeps
-    # a fitting image-bearing request byte-exact and codec-free.
-    if not guarded and not changed and len(body) + padding < ceiling:
+    # A body that fits as received needs no measurement at all: re-serializing
+    # valid JSON only shrinks it (whitespace and duplicate keys go away, escapes
+    # collapse) except for number respelling, which `padding` already covers. This
+    # is the hot path, and skipping it is what keeps a fitting image-bearing
+    # request byte-exact and codec-free. An image is never touched just for being
+    # large: only the body's own size against the gateway cap decides.
+    if not changed and len(body) + padding < ceiling:
         return body, stats
 
     measured, serializer = _measure(doc, images)
-    for image in guarded:
-        omit(image, force=True)
-
     retained = len(images) - stats['removed']
     for image in images:
         if measured < ceiling or retained <= PRESERVE_IMAGES:
@@ -525,48 +503,45 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, mutated=Fals
         if not image.removed and omit(image):
             retained -= 1
 
-    # Only now, over the ceiling, does geometry matter: a source beyond the
-    # provider's pixel limit has to go or be shrunk, and reading its header is
-    # the cheap way to find out.
-    for image in images:
-        if not image.removed and image.offset:
-            size = image.dimensions()
-            if size and size[0] * size[1] > MAX_SOURCE_PIXELS:
-                omit(image, 'source exceeds the pixel limit', force=True)
-
     inline = [image for image in images if not image.removed and image.offset]
     # No codec can help when non-image fields alone exceed the ceiling.
     available = ceiling - 1 - (measured - sum(image.json_url_bytes for image in inline))
-    jobs = _select_images(images, measured, ceiling) if available > 0 else []
+    if available <= 0:
+        jobs = []
+    else:
+        # Rank the candidates, which needs their geometry. The probe is header-only
+        # and bounded, and it runs only here, on a body that is already over the
+        # ceiling -- never on the forwarding path. An image whose header cannot be
+        # read keeps `size = None` and is planned last.
+        for image in inline:
+            image.dimensions()
+        jobs = _select_images(images, measured, ceiling)
 
-    def encode(job):
-        image, target, _ = job
+    def encode(image, target):
         worker = reservation.fork()
         try:
             return _encode_image(image, target, worker)
         finally:
             worker.release()
 
-    # Walk the preselected plan once. Savings are exact after each encode, so a
-    # mandatory job is always run and an optional one only while the measured
-    # body is still over the ceiling; an image is never encoded twice.
-    for job in jobs:
-        image, _, required = job
-        if not required and measured < ceiling:
-            continue
-        result = encode(job)
+    # Walk the preselected plan once, while the measured body is still over the
+    # ceiling. Savings are exact after each encode, so an encode that closes the
+    # gap stops the rest of the plan; an image is never encoded twice.
+    for image, target in jobs:
+        if measured < ceiling:
+            break
+        result = encode(image, target)
         if result is None:
             # The relay could not decode/encode it (unsupported format, corrupt
             # bytes, or not enough reserve). Say so instead of blaming the budget.
             omit(image, 'unsupported or undecodable image format')
             continue
         data, media_type = result
-        # An image whose header could not be read is kept whatever its size: the
-        # re-encode is the only way its dimensions become known, and it was
-        # scheduled as mandatory. For a known image a re-encode that did not
-        # shrink it wastes the client's latency and the gateway's bytes, so the
-        # original wins.
-        if image.size is None or len(data) < image.raw_bytes or _over_dimensions(image.size):
+        # A re-encode is only adopted when it actually helps: it shrank the image,
+        # or its dimensions were unknown until the codec ran (a format with no
+        # header parser here). Otherwise the original wins, keeping the client's
+        # bytes and the prompt-cache prefix intact.
+        if image.size is None or len(data) < image.raw_bytes:
             old_bytes = image.json_bytes
             image.replace(data, media_type)
             measured += image.json_bytes - old_bytes
