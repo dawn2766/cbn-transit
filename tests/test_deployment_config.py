@@ -6,6 +6,7 @@ relay process — that is the only place the client key can select an account.
 
 The .cnb.yml assertions stay in cnb2dsh (they describe the workspace repo).
 """
+import re
 import unittest
 from pathlib import Path
 
@@ -133,6 +134,30 @@ class DeploymentConfigTests(unittest.TestCase):
         self.assertIn('ssl_certificate     /etc/letsencrypt/live/ai.example.com/fullchain.pem;',
                       self.server)
         self.assertIn('/.well-known/acme-challenge/', self.config)
+
+
+class BootstrapScriptTests(unittest.TestCase):
+    """The account replay script must carry no deployment data of its own.
+
+    An organization name in this file would be published with the repository, so
+    each account's repository is read from its own secret file instead; a
+    hard-coded table would also be wrong for anyone else's install.
+    """
+
+    def setUp(self):
+        self.source = (REPO / 'deploy' / 'bootstrap-accounts.sh').read_text(encoding='utf-8')
+
+    def test_each_account_repository_comes_from_its_secret_file(self):
+        self.assertIn('/root/.cnb/repo.$id', self.source)
+        self.assertIn('--repo "$repo"', self.source)
+        # No organization slug is baked in: an assignment of the form
+        # `repo="org/name"` would be deployment data, not code.
+        self.assertIsNone(re.search(r'^\s*repo="[^"$]*/[^"$]*"', self.source, re.MULTILINE))
+
+    def test_the_chain_is_a_single_editable_list(self):
+        self.assertRegex(self.source, r'(?m)^CHAIN="[\w ]+"$')
+        # The per-account upsert loop walks exactly that list.
+        self.assertIn('for id in $CHAIN; do', self.source)
 
 
 if __name__ == '__main__':
