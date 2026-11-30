@@ -8,12 +8,13 @@
 答案会改变方案，别假设：
 
 1. **有域名 + 一台能对公网开 443 的 VPS 吗？** 两者都没有就没有固定域名，
-   只能用会漂移的 `https://<子域名>-9001.cnb.run` 并手工改 `baseURL`。
+   只能用会漂移的 `https://<bid>-9001.cnb.run` 并手工改 `baseURL`。
    VPS 的 443 必须对公网可达——工作区要回连 `POST /ops/register`。
 2. **要接几个 CNB 账号？** 多账号不是一个账号开几个 Key：**客户端 Key 属于具体账号**
    （它同时是那个账号工作区的 `PROXY_KEY`），账号数 = 工作区数 = 注册表条目数。
    每个账号要各自建组织、仓库、秘钥仓库和工作区。账号之间**额度完全独立**，
-   本仓库不做配额池化，也不允许一个账号的 Key 借用另一个账号的额度。
+   本仓库不做配额合并计数，也不允许一个账号的 Key 借用另一个账号的额度。
+   可选的积分池只决定「先花哪个账号的额度」，花掉的仍记在原账号名下。
 3. **代码仓库是公开还是私有？** 别凭印象，直接验：
 
    ```bash
@@ -32,15 +33,15 @@
 
 ## 2. 账号模型与三条不变量
 
-`/etc/cnb-ai/config/accounts.json`（root:root 600）是唯一事实源：
+`/etc/cnb-ai/config/accounts.json`（root 600）是唯一事实源：
 
 | 字段 | 谁写 | 谁读 | 含义 |
 |---|---|---|---|
 | `key_sha256` | `put-account` | 中继 | 客户端 Key 的摘要；明文**从不落盘** |
 | `reg_token` | `put-account`（生成）/ 注册服务 | 注册服务 | 该账号的 `X-Reg-Token`，账号间不得复用 |
-| `upstream` | 注册服务 | 中继 | 当前 `business_id-端口.cnb.run`，未注册为空 |
+| `upstream` | 注册服务 | 中继 | 当前 `<bid>-<port>.cnb.run`，未注册为空 |
 | `port` | 注册服务 / `--port` | 中继、看门狗 | 工作区代理端口 |
-| `repo` | `put-account` | 看门狗 | 该账号的 `org/repo` |
+| `repo` | `put-account` | 看门狗、`/pool/state` | 该账号的 `org/repo`（组织名供 `/pool/state` 展示） |
 | `cnb_token` | `put-account` | 看门狗 | 该账号的 CNB 个人令牌 |
 
 三条不变量（测试里逐条钉住，[tests/test_accounts.py](../tests/test_accounts.py)）：
@@ -51,6 +52,9 @@
 
 > 因此 `proxy.yml` 里的 `PROXY_KEY` 与注册表里该账号的 Key 摘要**必须是同一把 Key**。
 > 写错了的表现是：该 Key 在中继层就 401，或工作区回 401 `invalid api key`。
+
+积分池在此之上再加一条：`pool.key_sha256` **不能与任何账号的 `key_sha256` 相同**
+（`set_pool` 会拒绝），否则同一个 Key 会有两种路由含义。
 
 ## 3. 密钥隔离（最容易出事的一步）
 
@@ -90,7 +94,7 @@ vhost 定稿之后必须跑一次：
 
 ```bash
 certbot renew --dry-run
-grep -c 'cnb_imgsanitize' /etc/nginx/sites-available/<域名>   # ≥ 2（location / 与 error_page 目标）
+grep -c 'cnb_imgsanitize' /etc/nginx/sites-available/<域名>   # ≥ 2（location / 与 upstream 块）
 grep -c '\$cnb_ai_upstream' /etc/nginx/sites-available/<域名> # = 0（多账号版不再用上游变量）
 nginx -t && systemctl reload nginx
 ```
@@ -100,7 +104,7 @@ nginx -t && systemctl reload nginx
 ## 5. 把工作区接到中转端
 
 `.cnb.yml` 两个阶段都要 `imports:`，`env:` 里只放非密钥值
-（`REGISTER_URL` 在私密文件里，也可以放 `env:`，它本身不是密钥）：
+（`REGISTER_URL` 也可以来自私密文件，它不是密钥）：
 
 ```yaml
 $:
@@ -160,7 +164,9 @@ sudo python3 - <<'PY'
 import json
 p = '/etc/cnb-ai/config/accounts.json'
 d = json.load(open(p))
-d['accounts']['primary']['upstream'] = 'deadrot0-9001.cnb.run'
+# 把 upstream 改成一个格式合法（[a-z0-9]+-[0-9]+.cnb.run）但不存在的子域名：
+# 注册表会校验这个形状，所以 <bid> 要换成编造的 id（绝不要填真实工作区）。
+d['accounts']['primary']['upstream'] = '<bid>-9001.cnb.run'
 json.dump(d, open(p, 'w'), indent=2)
 PY
 watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models -H 'Authorization: Bearer $A'"
@@ -172,6 +178,11 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 
 2026-11-04 的历史观测：cron 路径约 82 秒恢复。这是当时单账号的结果，不是对当前
 多账号控制器的时长承诺。
+
+**积分池验收**：写入系统级 Key 后，先确认请求落在链头账号（`show-pool` 的
+`active` 一行），再让链头返回一次「AI credits 用尽」，确认 `pool switch` 日志
+出现、`pool-state.json` 的 `active` 与 `epoch` 都更新，且账号级 Key 仍然各自
+`200`。注意判据只认额度用尽，其它拒绝不会切号。
 
 ## 7. 密钥轮换顺序（按账号）
 
@@ -203,8 +214,12 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
    curl -s -o /dev/null -w 'old key: %{http_code}\n' https://<域名>/v1/models -H "Authorization: Bearer <旧>"  # 期望 401
    curl -s -o /dev/null -w 'other:   %{http_code}\n' https://<域名>/v1/models -H "Authorization: Bearer <B 账号>"
    curl -s -o /dev/null -w 'old reg: %{http_code}\n' -X POST https://<域名>/ops/register \
-     -H "X-Reg-Token: <旧 TOKEN>" -H 'Content-Type: application/json' -d '{"uri":"https://aaaa-9001.cnb.run"}'  # 期望 403
+     -H "X-Reg-Token: <旧 TOKEN>" -H 'Content-Type: application/json' -d '{"uri":"https://<bid>-9001.cnb.run"}'  # 期望 403
    ```
+
+系统级 Key 的轮换是另一条独立路径：`put-pool --key-file /root/.cnb/pool.new`
+（不给 `--chain` 就保留现有链），中继按 mtime 热加载，**不需要重启**。
+验收：新 Key 200 / 旧 Key 401 / 账号级 Key 仍 200。之后记得换掉客户端里的 Key。
 
 ## 8. 全部可配环境变量
 
@@ -213,6 +228,8 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 | 变量 | 默认 | 读取者 | 作用 |
 |---|---|---|---|
 | `CNB_ACCOUNTS_FILE` | `/etc/cnb-ai/config/accounts.json` | 中继、注册服务、看门狗 | 账号注册表（systemd 已固定） |
+| `CNB_POOL_STATE_FILE` | `/etc/cnb-ai/config/pool-state.json` | 中继 | 积分池指针（systemd 已固定） |
+| `CNB_QUOTA_ERRCODES` | 空（内置 `402`） | `cnb_pool.py` | 追加「额度用尽」的 errcode，逗号分隔 |
 | `CNB_RELAY_BODY_BUFFER_BYTES` | `536870912` | imgsanitize.py | 中继共享原始请求体预算 |
 | `REGISTER_ENV_FILE` | `/root/.cnb/register.env` | cnb-register.py | 仅升级时导入 `primary` 用 |
 | `REGISTER_SEED_KEY_FILE` | `/root/.cnb/client-key` | cnb-register.py | 升级时 `primary` 的客户端 Key |
@@ -221,13 +238,13 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 | `REGISTER_HEALTH_TIMEOUT` | `5` | cnb-register.py | 候选工作区 `/health` 探测超时（秒） |
 | `REGISTER_READ_TIMEOUT` | `10` | cnb-register.py | 读请求体超时（秒） |
 | `FIXED_URL`、`CNB_ACCOUNTS_FILE` | 见模板 | watchdog | 必填项；缺任一项直接 `exit 78`，不探测 |
+| `FAKEDEATH_STOP_WAIT` | `5` | watchdog | stop 与 start 之间的等待（秒） |
+| `CNB_API`、`WATCHDOG_LOG`、`WATCHDOG_STATE_DIR`、`PYTHON` | 见模板 | watchdog | 平台基址、日志、状态目录、解释器 |
 
 > **注册表损坏时不会被当成空文件。** `cnb-register.py` 只在文件**不存在**时按空注册表
 > 处理并在启动时导入 `primary`；文件存在但解析/校验失败时，它拒绝改写，
 > `/ops/register` 与 `GET /` 返回 `503 account registry is unusable`。手工改坏注册表
 > （少个逗号、端口写错）不会再顺带删掉其它账号的 Key 摘要与令牌。
-| `FAKEDEATH_STOP_WAIT` | `5` | watchdog | stop 与 start 之间的等待（秒） |
-| `CNB_API`、`WATCHDOG_LOG`、`WATCHDOG_STATE_DIR`、`PYTHON` | 见模板 | watchdog | 平台基址、日志、状态目录、解释器 |
 
 `cnb-register.py`、`cnb-ai-watchdog.sh`、`imgsanitize.py` 的注释指向本文件。
 
@@ -242,6 +259,10 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
   cron 重注册（82 秒恢复），两者共用同一套 `imports:` + `POST /ops/register`
   逻辑。2026-11-04→05 夜间确实发生过一次回收且域名跟上了，但在没有抓启动
   日志之前应把它归功于 cron。
+- **积分池的月份边界只由离线测试覆盖**（`tests/test_pool.py` 的
+  `PoolMonthBoundaryTests` / `PoolMonthRolloverTests`）；真实的跨月切换发生在
+  服务器上，还没有在真机跨过一次自然月。旧状态文件的 mtime 兜底行为也只在
+  离线测试里验证过。
 - **仓库可见性不能通过 CNB OpenAPI 修改**（`PATCH /{repo}` 只接受
   description/site/topics/license）。把代码仓库设为私有是页面上的手动操作。
 - **OpenAPI 不能删除仓库**：`DELETE /{repo}` 在 `group_protection=1` 时返回

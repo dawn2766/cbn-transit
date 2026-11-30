@@ -19,6 +19,7 @@ import json
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -202,6 +203,89 @@ class QuotaDetectionTests(unittest.TestCase):
         # A stale member (removed from the chain) must not strand the pool.
         self.assertEqual(cnb_pool.rotation(['a', 'b', 'c'], 'gone'), ['a', 'b', 'c'])
         self.assertEqual(cnb_pool.rotation([], 'a'), [])
+
+
+class PoolMonthBoundaryTests(unittest.TestCase):
+    """The cursor belongs to one billing month: a new month restores the head.
+
+    CNB refills every organization's free AI credits when a calendar month ends
+    (500 credits/month, no carry-over), so a pointer left on a lower-priority
+    account must stop applying at the boundary -- otherwise the pool would keep
+    spending the account last month happened to end on while the higher-priority
+    ones were full again.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = str(Path(self.tmp.name) / 'pool-state.json')
+
+    def test_a_month_is_named_in_the_platforms_time_zone(self):
+        # 2026-11-30T15:59:59Z is still November in Beijing (23:59:59 +08:00);
+        # one second later it is the 1st of December there.
+        self.assertEqual(cnb_pool.current_month(1796054399), '2026-11')
+        self.assertEqual(cnb_pool.current_month(1796054400), '2026-12')
+        self.assertRegex(cnb_pool.current_month(), r'^\d{4}-\d{2}$')
+
+    def test_a_cursor_from_an_earlier_month_reads_as_unset(self):
+        self.assertTrue(cnb_pool.save_state('beta', self.state, now=1796054399))
+        self.assertEqual(cnb_pool.load_state(self.state, now=1796054399), 'beta')
+        # The same file, one second past the boundary: it no longer applies.
+        self.assertEqual(cnb_pool.load_state(self.state, now=1796054400), '')
+
+    def test_a_cursor_without_a_month_stamp_uses_the_files_own_month(self):
+        # A state file written by an older build carries no month. Its mtime is
+        # the month it belongs to, so a selection made this month keeps working
+        # across the upgrade instead of silently moving traffic to the head.
+        Path(self.state).write_text(json.dumps({'version': 1, 'active': 'gamma'}),
+                                    encoding='utf-8')
+        self.assertEqual(cnb_pool.load_state(self.state), 'gamma')
+        # Read as if a later month had begun, the same file is stale. Any month is
+        # at most 31 days long, so five weeks always crosses one boundary.
+        self.assertEqual(cnb_pool.load_state(self.state, now=time.time() + 35 * 86400), '')
+
+    def test_the_saved_state_records_its_month(self):
+        cnb_pool.save_state('beta', self.state, now=1796054400)
+        stored = json.loads(Path(self.state).read_text(encoding='utf-8'))
+        self.assertEqual(stored, {'version': 1, 'active': 'beta', 'epoch': '2026-12'})
+        self.assertEqual(cnb_pool.state_epoch(self.state), '2026-12')
+
+
+class PoolMonthRolloverTests(PoolStateMixin):
+    """The request path itself: a new month retries the head without a timer."""
+
+    def test_the_new_month_starts_spending_at_the_head_again(self):
+        self.write()
+        # The last month ended on gamma after alpha and beta ran out.
+        cnb_pool.save_state('gamma', self.state)
+        self.assertEqual(self.active(), 'gamma')
+        # A month later the file is unchanged, but every allowance is full again.
+        following = cnb_pool.current_month() + '-next'
+        with mock.patch.object(cnb_pool, 'current_month', return_value=following):
+            contacted = self.attempt(self.handler(SYSTEM_KEY),
+                                     {HOST_A: [streamed()], HOST_B: [streamed()],
+                                      HOST_C: [streamed()]})
+        self.assertEqual(contacted, [HOST_A])
+
+    def test_a_switch_in_the_new_month_is_remembered_again(self):
+        self.write()
+        cnb_pool.save_state('gamma', self.state)
+        following = cnb_pool.current_month() + '-next'
+        with mock.patch.object(cnb_pool, 'current_month', return_value=following):
+            # The head is full again, so this pass starts there and moves on
+            # when *it* runs out -- and the new position is stamped with the new
+            # month rather than being thrown away on the next request.
+            contacted = self.attempt(self.handler(SYSTEM_KEY),
+                                     {HOST_A: [buffered(400, QUOTA_400)],
+                                      HOST_B: [streamed()]})
+            self.assertEqual(contacted, [HOST_A, HOST_B])
+            stored = json.loads(Path(self.state).read_text(encoding='utf-8'))
+            self.assertEqual(stored['epoch'], following)
+            self.assertEqual(stored['active'], 'beta')
+            # And it still applies: the next request goes straight to beta.
+            contacted = self.attempt(self.handler(SYSTEM_KEY),
+                                     {HOST_B: [streamed()]})
+            self.assertEqual(contacted, [HOST_B])
 
 
 class PoolRegistryTests(unittest.TestCase):

@@ -11,9 +11,13 @@ The relay uses it as follows:
 * a request carrying the system key is sent to the account the cursor names;
 * only when that account answers "AI credits exhausted" does the relay step to
   the next account in the chain and resend -- and the cursor moves with it, so
-  every later request keeps using the account that answered. A month boundary
-  therefore recovers by itself: the next request retries, finds credits, and
-  stays there.
+  every later request keeps using the account that answered.
+* the cursor belongs to the month it was written in. CNB resets each
+  organization's free AI credits at the end of the calendar month, so a pointer
+  left on a lower-priority account would keep spending that account first even
+  though the higher ones are full again. A cursor stamped with an earlier month
+  therefore reads as "unset", which restores the head of the chain -- and the
+  check is one string compare on the request path, with no timer and no write.
 * any other refusal is returned as-is and never switches accounts;
 * a transport failure (no response at all) may fail over to the next account
   without moving the cursor: the account is unreachable, not spent, and calling
@@ -33,9 +37,15 @@ import json
 import os
 import re
 import tempfile
+import time
 
 STATE_VERSION = 1
 DEFAULT_STATE_PATH = '/etc/cnb-ai/config/pool-state.json'
+
+# CNB refills each organization's free AI credits at the end of every calendar
+# month (500 credits/month, unused credits do not carry over), and it meters in
+# Beijing time, so a cursor is only meaningful inside the month that wrote it.
+MONTH_OFFSET_SECONDS = 8 * 3600
 
 # CNB AI gateway error codes that mean "no credits left" rather than "bad
 # request". 402 is the documented payment-required status; the deployment can
@@ -145,18 +155,46 @@ def next_member(chain, active):
     return chain[(chain.index(active) + 1) % len(chain)]
 
 
-def load_state(path=DEFAULT_STATE_PATH):
-    """The remembered active account id, or '' when absent/unreadable.
+def current_month(now=None):
+    """The billing month as `YYYY-MM`, in the platform's time zone (UTC+8).
+
+    CNB refills each organization's free credits when a calendar month ends, so
+    this string is the identity of one allowance period. `now` is a Unix
+    timestamp; the default is the current time.
+    """
+    stamp = time.time() if now is None else now
+    return time.strftime('%Y-%m', time.gmtime(stamp + MONTH_OFFSET_SECONDS))
+
+
+def load_state(path=DEFAULT_STATE_PATH, now=None):
+    """The remembered active account id, or '' when absent/unreadable/stale.
 
     State is a preference: a missing, stale or malformed file simply means "start
     at the head of the chain", never an error the request path has to handle.
+
+    A cursor written in an earlier month is stale on purpose. Every account's
+    allowance was refilled since, so the pool must start from its highest
+    priority member again instead of continuing to spend whichever account the
+    last month ended on. Treating the stale cursor as unset does exactly that
+    without a scheduler, a timer, or a write on the request path; the file is
+    rewritten the next time a real switch happens.
+
+    A file written before this rule existed has no ``epoch``. Its modification
+    time answers the same question -- the file was last touched in the month the
+    pointer belongs to -- which keeps a live manual selection working across the
+    upgrade instead of silently moving traffic to the head of the chain.
     """
     try:
         with open(path, encoding='utf-8') as handle:
             doc = json.load(handle)
+            written = os.fstat(handle.fileno()).st_mtime
     except (OSError, ValueError, UnicodeError):
         return ''
     if not isinstance(doc, dict) or doc.get('version') != STATE_VERSION:
+        return ''
+    epoch = doc.get('epoch')
+    month = epoch if isinstance(epoch, str) and epoch else current_month(written)
+    if month != current_month(now):
         return ''
     active = doc.get('active')
     return active if isinstance(active, str) else ''
@@ -171,8 +209,28 @@ def state_stamp(path=DEFAULT_STATE_PATH):
     return (stat.st_mtime_ns, stat.st_size)
 
 
-def save_state(active, path=DEFAULT_STATE_PATH):
-    """Atomically remember `active`; a failure is reported, never raised.
+def state_epoch(path=DEFAULT_STATE_PATH):
+    """The month a state file claims, or '' when it is absent/unreadable.
+
+    A file from before the ``epoch`` field answers with the month of its own
+    modification time, which is the month it belongs to. Diagnostics only: an
+    operator asking "why did it go back to the first account" gets an answer
+    from `show-pool` instead of having to read the file.
+    """
+    try:
+        with open(path, encoding='utf-8') as handle:
+            doc = json.load(handle)
+            written = os.fstat(handle.fileno()).st_mtime
+    except (OSError, ValueError, UnicodeError):
+        return ''
+    if not isinstance(doc, dict) or doc.get('version') != STATE_VERSION:
+        return ''
+    epoch = doc.get('epoch')
+    return epoch if isinstance(epoch, str) and epoch else current_month(written)
+
+
+def save_state(active, path=DEFAULT_STATE_PATH, now=None):
+    """Atomically remember `active` for the current month; failures are reported.
 
     The cursor is an optimization over "start at the head of the chain", so a
     read-only or missing directory must not fail the request that discovered the
@@ -180,7 +238,8 @@ def save_state(active, path=DEFAULT_STATE_PATH):
     """
     if not isinstance(active, str) or not active:
         return False
-    payload = json.dumps({'version': STATE_VERSION, 'active': active},
+    payload = json.dumps({'version': STATE_VERSION, 'active': active,
+                          'epoch': current_month(now)},
                          ensure_ascii=False, sort_keys=True) + '\n'
     directory = os.path.dirname(os.path.abspath(path))
     try:

@@ -24,7 +24,12 @@ CLI=/usr/local/bin/cnb_accounts.py
 # Highest priority first. Edit this list to re-order; the whole chain is
 # rewritten each run, and the cursor is left alone (a re-prioritisation must not
 # silently move live traffic).
-CHAIN="primary whale ghw"
+CHAIN="primary beta gamma"
+# Which CNB repository serves each account's workspace proxy, by account id.
+# A id with no entry here keeps whatever repository the registry already holds.
+REPO_OF_primary="<org-alpha>/cnb2dsh"
+REPO_OF_beta="<org-beta>/cnb2dsh"
+REPO_OF_gamma="<org-gamma>/cnb2dsh"
 # Optional: the system key every pool request carries.
 SYSTEM_KEY_FILE=/root/.cnb/pool.key
 
@@ -58,12 +63,10 @@ python3 "$CLI" --path "$ACCOUNTS" list || true
 for id in $CHAIN; do
   [ -f "/root/.cnb/key.$id" ] || { echo "missing /root/.cnb/key.$id" >&2; exit 1; }
   [ -f "/root/.cnb/reg.$id" ] || { echo "missing /root/.cnb/reg.$id" >&2; exit 1; }
-  case "$id" in
-    primary) repo="Dawn2766/cnb2dsh" ;;
-    ghw)     repo="Jarlic12/cnb2dsh" ;;
-    whale)   repo="Whale2766/cnb2dsh" ;;
-    *)       repo="" ;;
-  esac
+  # The repository name is deployment data, not a secret: read it from the
+  # per-account variable above so no real organization name is committed here.
+  repo_var="REPO_OF_$id"
+  repo="${!repo_var:-}"
   args=(--id "$id" --key-file "/root/.cnb/key.$id" \
         --reg-token "$(cat "/root/.cnb/reg.$id")" --port 9001)
   [ -n "$repo" ] && args+=(--repo "$repo")

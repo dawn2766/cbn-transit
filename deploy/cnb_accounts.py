@@ -483,11 +483,20 @@ def _show_pool(args):
     if not chain:
         print('pool: not configured')
         return
-    active = pool.load_state(_pool_state_path(args))
+    state = _pool_state_path(args)
+    active = pool.load_state(state)
     print('chain:  %s' % ' > '.join(chain))
     print('key:    %s' % ('set' if pool_digest(doc) else 'unset'))
     if not active:
-        print('active: %s (chain head; nothing has failed over yet)' % chain[0])
+        # An empty cursor means the head is used. Say why, because "it went back
+        # to the first account on its own" is the month boundary at work rather
+        # than a lost setting.
+        stamp = pool.state_epoch(state)
+        if stamp and stamp != pool.current_month():
+            print('active: %s (chain head; the recorded pointer is from %s and the '
+                  'month has since changed)' % (chain[0], stamp))
+        else:
+            print('active: %s (chain head; nothing has failed over yet)' % chain[0])
     elif active not in chain:
         print('active: %s (no longer a member; the head is used)' % active)
     else:

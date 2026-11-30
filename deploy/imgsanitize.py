@@ -302,18 +302,28 @@ class _PoolRoute:
 # client carrying the same system key.
 # ---------------------------------------------------------------------------
 _cursor_lock = threading.Lock()
-_cursor = {'stamp': False, 'active': ''}
+_cursor = {'stamp': False, 'month': '', 'active': ''}
 
 
 def active_account(chain):
-    """The chain member currently in use, starting at the head when unset."""
+    """The chain member currently in use, starting at the head when unset.
+
+    The cached value is keyed by the state file's fingerprint *and* by the
+    billing month: the file does not change at a month boundary, but its meaning
+    does. CNB refills every account's AI credits when the month ends, so a
+    pointer left on a lower-priority account must stop applying -- otherwise the
+    pool would keep spending the account last month happened to end on while the
+    higher-priority ones were full again. Both keys are cheap: a stat and one
+    string format per request, against a request that takes milliseconds.
+    """
     if not chain:
         return ''
     path = CONF['pool_state']
     stamp = cnb_pool.state_stamp(path)
+    month = cnb_pool.current_month()
     with _cursor_lock:
-        if stamp != _cursor['stamp']:
-            _cursor.update(stamp=stamp, active=cnb_pool.load_state(path))
+        if stamp != _cursor['stamp'] or month != _cursor['month']:
+            _cursor.update(stamp=stamp, month=month, active=cnb_pool.load_state(path))
         remembered = _cursor['active']
     return remembered if remembered in chain else chain[0]
 
@@ -331,7 +341,8 @@ def remember_active(account_id):
         note('pool cursor not written to %s (read-only?); next request uses the head'
              % path)
     with _cursor_lock:
-        _cursor.update(stamp=cnb_pool.state_stamp(path), active=account_id)
+        _cursor.update(stamp=cnb_pool.state_stamp(path),
+                       month=cnb_pool.current_month(), active=account_id)
 
 
 # ---------------------------------------------------------------------------

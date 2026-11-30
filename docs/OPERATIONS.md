@@ -66,7 +66,7 @@ sudo systemctl is-active nginx cnb-register cnb-imgsanitize
 | 中继拒绝加载 | 有 `accounts unusable: <原因>` → 按原因改，改完自动重读 |
 
 常见原因：文件是 `0644`（install 会改 600）、手工编辑时 JSON 语法错、
-`upstream` 写成完整 URL（只能是 `<id>-<port>.cnb.run`）、两个账号共用同一个 `reg_token`。
+`upstream` 写成完整 URL（只能是 `<bid>-<port>.cnb.run`）、两个账号共用同一个 `reg_token`。
 
 ## 整层：所有 Key 都不通
 
@@ -78,7 +78,7 @@ sudo systemctl is-active nginx cnb-register cnb-imgsanitize
 | 中继自检 | `curl -s http://127.0.0.1:9004/healthz` |
 | 证书有效期 | `openssl s_client -connect <域名>:443 -servername <域名> </dev/null \| openssl x509 -noout -dates` |
 | DNS | `dig +short <域名>` |
-| 端口监听 | `ss -lntp \| grep -E ':(443|9003|9004)'` |
+| 端口监听 | `ss -lntp`（看 443 / 9003 / 9004） |
 
 502 且日志 `no resolver defined`：这是**旧版单账号 vhost** 的残留（它用变量 upstream）。
 多账号版 vhost 不含 `$cnb_ai_upstream`，按 README 重新渲染 vhost 即可。
@@ -121,21 +121,21 @@ curl -sS "https://<该账号当前 business_id>-9001.cnb.run/v1/models" -H "Auth
 |---|---|---|
 | nginx | 无（`client_max_body_size 0`） | — |
 | 中继（本仓库） | 共享预算 `CNB_RELAY_BODY_BUFFER_BYTES`（默认 512 MiB）；含图请求另有 **10 MiB 网关线路预算** | JSON `413` + `max_body_bytes`；并发争用 `503 relay_busy` + `Retry-After` |
-| 工作区代理 | `PROXY_BODY_BUFFER_BYTES`（默认 1 GiB），单请求容量为 1/4 | JSON `413` + `max_body_bytes`；`503 server_busy` |
+| 工作区代理 | `PROXY_BODY_BUFFER_BYTES`（默认 1 GiB），单请求容量为其 1/4 | JSON `413` + `max_body_bytes`；`503 server_busy` |
 | **CNB AI 网关** | **10 MiB，不可配置** | `413 … limit 10.00MB` |
 
 10 MiB 是**出站**预算：含图片的请求在被中继压到 10 MiB 以内之后才可能成功，
 所以"把中继预算调大"对这个 413 没有帮助。
 
-中继不会给装得下的请求增加任何成本：体积不超过网关预算 1/3 的请求（约 3.3 MiB，
-这是由工作区代理的变换边界推出的上界，不是估算值）既不解析也不做图片预算，直接
-字节级转发；更大的请求才解析一次并按线路预算决定是否要压缩/省略图片。因此
-`journalctl -u cnb-imgsanitize` 里出现 `image budget` 行，就意味着这一次请求确实
-超过了 10 MiB 预算线索——它是排障信号，而不是常态。
+中继不会给装得下的请求增加任何成本：体积不超过「网关预算 − 4 KiB」的 1/5
+（约 2.0 MiB，这是由工作区代理的变换边界推出的上界，不是估算值）的请求既不解析
+也不做图片预算，直接字节级转发；更大的请求才解析一次并按线路预算决定是否要
+压缩/省略图片。因此 `journalctl -u cnb-imgsanitize` 里出现 `image budget` 行，
+就意味着这一次请求确实超过了 10 MiB 预算线索——它是排障信号，而不是常态。
 
 | 响应 | 含义 | 处理 |
 |---|---|---|
-| `400` `11128` | 渠道校验，指纹未被中和 | 确认 vhost 把 `/v1/chat/completions` 指向 `cnb_imgsanitize` |
+| `400` `11128` | 渠道校验，指纹未被中和 | 确认 vhost 把 `/v1/chat/completions` 指向 `cnb_imgsanitize`；见 [CLIENT-PROMPTS](CLIENT-PROMPTS.md) |
 | `400` `11133` | 工具配对不完整 | 中继已尝试修复并重试一次；仍失败说明修复未改变配对，检查客户端历史 |
 | `401 invalid api key`（中继层） | Key 不在注册表 | 见「单账号 401」 |
 | `413` HTML | 有别的 nginx 层加了 `client_max_body_size`（本仓库 vhost 为 `0`） | 找出并去掉那一层的上限 |
@@ -158,8 +158,8 @@ curl -sN https://<域名>/v1/chat/completions -H "Authorization: Bearer $K" \
 
 ## 主动验证自愈
 
-见 [DEPLOYMENT §6](DEPLOYMENT.md#6-验收双账号--主动打断自愈)：改坏**一个**账号的
-upstream，确认它自己恢复、另一个账号全程 `200`。
+见 [DEPLOYMENT §6](DEPLOYMENT.md)：改坏**一个**账号的 upstream，确认它自己恢复、
+另一个账号全程 `200`。
 
 ## 紧急处置
 
@@ -188,27 +188,53 @@ curl -sS "$D/pool/state" -H "Authorization: Bearer $K"
 | `curl` `503 pool-not-configured` | 同上，池未配置 | 同上 |
 | `/pool/state` 里 `registered:false` | 该成员还没注册工作区 | 该账号的 cron / 看门狗 |
 | 请求 `503` 且日志 `no pool account has a registered workspace` | 整个池都没工作区 | 先修账号级可用性 |
+| `show-pool` 的 `active` 是链头，并提示记录的月份已过期 | 月份边界：`epoch` 与当前月份不一致，指针按未设置处理 | 正常，不是丢配置 |
+
+`show-pool` 输出里的 `active` 一行会区分两种情况：`chain head; nothing has failed
+over yet`（从未切过号）与 `chain head; the recorded pointer is from <YYYY-MM> and the
+month has since changed`（跨月失效）。后者无需处理。
 
 ### 切号是预期行为，不是故障
 
 | 日志 | 含义 | 动作 |
 |---|---|---|
 | `pool switch a -> b (AI credits exhausted)` | 该账号确实见底，已记住 b | 无需处理；额度重置前一直用 b |
-| `pool exhausted: all N chain member(s)` | 一轮都见底 | 已返回错误并把游标复位链头；等额度重置 |
+| `pool exhausted: all N chain member(s)` | 一轮都见底 | 已返回错误并把指针复位链头；等额度重置 |
 | `pool member 'x' has no registered workspace; skipped` | 该成员跳过 | 修那个账号 |
 | `pool member 'x' has no readable client key; skipped` | 缺 `/root/.cnb/key.x` | 补文件（600） |
 
-**切号只在「额度见底」时发生**：`11128`、`11133`、`413`、限流、5xx、传输失败一律不切。
+**切号只在「AI credits 用尽」时发生**：`11128`、`11133`、`413`、限流、5xx、传输失败一律不切。
 看到「池一直用同一个账号」是正常的，不是卡住。
+
+### 跨月：指针为什么自己回到链头
+
+CNB 的免费额度是 **500 credits/月**，每个自然月边界清零且不结转；平台按北京时间
+（UTC+8）划分自然月。池的指针因此带一个月份戳 `epoch`：
+
+```json
+{"version": 1, "active": "gamma", "epoch": "2026-11"}
+```
+
+`pool-state.json` 的 `epoch` 与当前月份（北京时区 `YYYY-MM`）不一致时，整份状态按
+「未设置」处理，请求直接从 `chain[0]` 开始，并在下一次真实切换时重写该文件。
+没有 `epoch` 的旧文件按其**修改时间所在月份**解释——所以升级后手工选定的账号不会
+在当月被静默挪回链头，而跨月后同样失效。因此每月 1 号之后不需要先失败一次，
+最高优先级的账号就会被先重试。
+
+| 现象 | 含义 |
+|---|---|
+| `/pool/state` 的 `active` 在月初变回链头 | 正常：`epoch` 过期 |
+| 手写 `pool-state.json` 后行为不符预期 | 缺 `epoch` 时按文件修改时间判月；用 `rotate-pool` 写，不要手写 |
+| `rotate-pool` 之后仍有旧行为 | 检查 `CNB_POOL_STATE_FILE` 指向的文件与 CLI `--state` 是否是同一个 |
 
 ### 手动调整
 
 ```bash
 C="sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json"
-$C show-pool                                  # 链 + 当前账号
-$C rotate-pool --id whale                     # 立刻改用 whale
+$C show-pool                                  # 链 + 当前账号 + 指针月份
+$C rotate-pool --id beta                      # 立刻改用 beta
 $C rotate-pool --next                         # 往前挪一格
-$C put-pool --chain primary,whale,ghw          # 改优先级（保留现有系统级 Key）
+$C put-pool --chain primary,beta,gamma        # 改优先级（保留现有系统级 Key）
 ```
 
 改优先级**不会**静默挪走流量：`put-pool` 只改链，当前账号由 `pool-state.json` 决定；
@@ -218,7 +244,7 @@ $C put-pool --chain primary,whale,ghw          # 改优先级（保留现有系�
 
 ```bash
 curl -s -X POST $D/pool/state -H "Authorization: Bearer $K" \
-  -H 'Content-Type: application/json' -d '{"chain":["primary","whale","ghw"],"active":"primary"}'
+  -H 'Content-Type: application/json' -d '{"chain":["primary","beta","gamma"],"active":"primary"}'
 ```
 
 ### 系统级 Key 的轮换
