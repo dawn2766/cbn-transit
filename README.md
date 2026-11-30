@@ -169,7 +169,7 @@ sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.j
   --reg-token "$(openssl rand -hex 24)" --cnb-token-file /root/.cnb/cnb.<id>
 ```
 
-一键重放（幂等；默认账号清单在脚本的 `CHAIN` 里，可用 `--chain` 覆盖）：`sudo ./deploy/bootstrap-accounts.sh --domain <域名> --chain "primary beta gamma"`。它按 `/root/.cnb/key.<id>` / `/root/.cnb/reg.<id>` 逐个 upsert，并在存在 `/root/.cnb/pool.key` 时写入积分池链。
+一键重放（幂等；默认账号清单在脚本的 `CHAIN` 里，可用 `--chain` 覆盖）：`sudo ./deploy/bootstrap-accounts.sh --domain <域名> --chain "primary beta gamma"`。它按 `/root/.cnb/key.<id>`、`/root/.cnb/reg.<id>` 与可选的 `/root/.cnb/repo.<id>`（该账号的工作区仓库 `<org>/cnb2dsh`）逐个 upsert，并在存在 `/root/.cnb/pool.key` 时写入积分池链。
 
 ```bash
 # 系统级 Key：生成一次，只放本机 root 文件；它同时也是客户端要带的那把 Key

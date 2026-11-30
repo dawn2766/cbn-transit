@@ -10,6 +10,7 @@
 #   /root/.cnb/key.<id>   client key  (also that workspace's PROXY_KEY)
 #   /root/.cnb/reg.<id>   REG_TOKEN   (must match that workspace's secrets repo)
 #   /root/.cnb/cnb.<id>   CNB personal access token (watchdog only)
+#   /root/.cnb/repo.<id>  <org>/<repo> whose workspace serves this account
 #
 # The pool is written only when the system key file exists, so a two-account
 # install keeps working unchanged until you opt in.
@@ -25,11 +26,6 @@ CLI=/usr/local/bin/cnb_accounts.py
 # rewritten each run, and the cursor is left alone (a re-prioritisation must not
 # silently move live traffic).
 CHAIN="primary beta gamma"
-# Which CNB repository serves each account's workspace proxy, by account id.
-# A id with no entry here keeps whatever repository the registry already holds.
-REPO_OF_primary="<org-alpha>/cnb2dsh"
-REPO_OF_beta="<org-beta>/cnb2dsh"
-REPO_OF_gamma="<org-gamma>/cnb2dsh"
 # Optional: the system key every pool request carries.
 SYSTEM_KEY_FILE=/root/.cnb/pool.key
 
@@ -63,10 +59,10 @@ python3 "$CLI" --path "$ACCOUNTS" list || true
 for id in $CHAIN; do
   [ -f "/root/.cnb/key.$id" ] || { echo "missing /root/.cnb/key.$id" >&2; exit 1; }
   [ -f "/root/.cnb/reg.$id" ] || { echo "missing /root/.cnb/reg.$id" >&2; exit 1; }
-  # The repository name is deployment data, not a secret: read it from the
-  # per-account variable above so no real organization name is committed here.
-  repo_var="REPO_OF_$id"
-  repo="${!repo_var:-}"
+  # The repository name is deployment data and lives beside the account's other
+  # secrets rather than in this script, so no real organization is committed.
+  repo=""
+  [ -f "/root/.cnb/repo.$id" ] && repo="$(cat "/root/.cnb/repo.$id")"
   args=(--id "$id" --key-file "/root/.cnb/key.$id" \
         --reg-token "$(cat "/root/.cnb/reg.$id")" --port 9001)
   [ -n "$repo" ] && args+=(--repo "$repo")
