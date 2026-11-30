@@ -171,6 +171,70 @@ upstream，确认它自己恢复、另一个账号全程 `200`。
 | 注册表被改坏 | 用 `/root/.cnb/key.<id>` + `put-account` 重建该账号；中继会热加载 |
 | 完全重建 | 重新执行 `sudo ./install.sh --domain <域名> --yes`（幂等，注册表保留） |
 
+## 积分池（系统级 Key）
+
+### 先分清是「池没配」还是「池都见底」
+
+```bash
+D=https://<域名>; K=<系统级 Key>
+sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json show-pool
+curl -sS "$D/pool/state" -H "Authorization: Bearer $K"
+```
+
+| 结果 | 结论 | 去查 |
+|---|---|---|
+| `pool: not configured` | 注册表没有 `pool` 段 | `put-pool --chain ...` 写入 |
+| `curl` `401` | Key 与 `pool.key_sha256` 不一致，或请求没带对 Key | 用 `sha256sum` 核对（只打摘要） |
+| `curl` `503 pool-not-configured` | 同上，池未配置 | 同上 |
+| `/pool/state` 里 `registered:false` | 该成员还没注册工作区 | 该账号的 cron / 看门狗 |
+| 请求 `503` 且日志 `no pool account has a registered workspace` | 整个池都没工作区 | 先修账号级可用性 |
+
+### 切号是预期行为，不是故障
+
+| 日志 | 含义 | 动作 |
+|---|---|---|
+| `pool switch a -> b (AI credits exhausted)` | 该账号确实见底，已记住 b | 无需处理；额度重置前一直用 b |
+| `pool exhausted: all N chain member(s)` | 一轮都见底 | 已返回错误并把游标复位链头；等额度重置 |
+| `pool member 'x' has no registered workspace; skipped` | 该成员跳过 | 修那个账号 |
+| `pool member 'x' has no readable client key; skipped` | 缺 `/root/.cnb/key.x` | 补文件（600） |
+
+**切号只在「额度见底」时发生**：`11128`、`11133`、`413`、限流、5xx、传输失败一律不切。
+看到「池一直用同一个账号」是正常的，不是卡住。
+
+### 手动调整
+
+```bash
+C="sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json"
+$C show-pool                                  # 链 + 当前账号
+$C rotate-pool --id whale                     # 立刻改用 whale
+$C rotate-pool --next                         # 往前挪一格
+$C put-pool --chain primary,whale,ghw          # 改优先级（保留现有系统级 Key）
+```
+
+改优先级**不会**静默挪走流量：`put-pool` 只改链，当前账号由 `pool-state.json` 决定；
+若该账号已不在链里，下个请求从链头开始。
+
+或走 HTTP（系统级 Key 鉴权，等价）：
+
+```bash
+curl -s -X POST $D/pool/state -H "Authorization: Bearer $K" \
+  -H 'Content-Type: application/json' -d '{"chain":["primary","whale","ghw"],"active":"primary"}'
+```
+
+### 系统级 Key 的轮换
+
+与账号级 Key 一样按「先生成、再写入、后验收」：
+
+```bash
+sudo sh -c 'openssl rand -hex 24 | sed "s/^/sk-/" > /root/.cnb/pool.new && chmod 600 /root/.cnb/pool.new'
+sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json \
+  put-pool --key-file /root/.cnb/pool.new
+# 验收：新 Key 200 / 旧 Key 401 / 账号级 Key 仍 200
+```
+
+中继按注册表 mtime 热加载，**不需要重启**。轮换后记得把客户端与 DSH 里的
+`CBN_POOL_API_KEY` 一起换掉。
+
 ## 常规体检与证书
 
 证书续期可能被 `certbot --nginx` 改坏 vhost（relay location 被还原），

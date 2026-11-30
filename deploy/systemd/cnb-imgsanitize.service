@@ -1,11 +1,18 @@
 [Unit]
-Description=CNB AI relay (multi-account) with request image budget
+Description=CNB AI relay (multi-account + credit pool) with request image budget
 After=network.target
 
 [Service]
 ExecStart=/usr/bin/python3 /opt/cnb-imgre/imgsanitize.py
 Environment=PYTHONPATH=/opt/cnb-imgre
 Environment=CNB_ACCOUNTS_FILE=/etc/cnb-ai/config/accounts.json
+# Which pool member is currently in use. Runtime state, not configuration, so it
+# lives beside the registry rather than in it: a failover must never rewrite the
+# file the registration service also writes.
+Environment=CNB_POOL_STATE_FILE=/etc/cnb-ai/config/pool-state.json
+# Extra errcode values that mean "no AI credits left" (comma separated, added to
+# the built-in 402). Leave unset unless the platform document says otherwise.
+#Environment=CNB_QUOTA_ERRCODES=
 Restart=always
 RestartSec=2
 # SIGTERM stops admission; let the main process drain worker threads.

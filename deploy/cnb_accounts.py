@@ -18,10 +18,24 @@ request belongs to without ever holding a usable key. An account's client key is
 also that account's workspace `PROXY_KEY`, so the relay forwards the credential
 unchanged and the account's own workspace stays the last authority on it.
 
+An optional top-level ``pool`` adds one **system key** that spends several
+accounts' AI credits in a configured priority order:
+
+    {"version": 1,
+     "accounts": {...},
+     "pool": {"key_sha256": "<digest of the system key>",
+              "chain": ["primary", "ghw", "whale"]}}
+
+Both forms coexist on one address: an account key still selects exactly its own
+account, and the system key selects the chain. The chain is configuration (this
+file); which chain member is currently in use is runtime state and lives in
+``pool-state.json``, so a failover never rewrites the registry.
+
 Writers replace the file atomically, so readers never observe a partial document
 and the relay reloads by mtime without a lock. One writer at a time is still
 required (`put_account` is read-modify-write); the registration service is
-single-threaded and installation is offline.
+single-threaded, the relay serializes its own pool writes, and installation is
+offline.
 """
 import argparse
 import hashlib
@@ -34,6 +48,13 @@ import tempfile
 
 DEFAULT_PATH = '/etc/cnb-ai/config/accounts.json'
 VERSION = 1
+# Upper bound on the chain. Every member is one more possible retry inside a
+# single request, so this is a latency budget rather than a storage limit.
+MAX_CHAIN = 24
+
+# Per-account client keys live in root-only files named after the account id, the
+# same convention the install helper uses (`/root/.cnb/key.<id>`).
+_KEY_DIR = '/root/.cnb'
 
 # A registered upstream is the workspace's CNB port-proxy host: <business_id>-<port>.cnb.run
 _UPSTREAM_RE = re.compile(r'^[a-z0-9]+-[0-9]+\.cnb\.run$')
@@ -102,6 +123,35 @@ def account_doc(account_id, key=None, key_sha256=None, reg_token='', upstream=''
     return entry
 
 
+def pool_doc(key=None, key_sha256=None, chain=()):
+    """Build the validated ``pool`` block, or None when the pool is unused.
+
+    An empty block is normalized to None so a registry that never configured a
+    system key carries no pool at all, rather than a half-configured one.
+    """
+    digest = key_sha256 if key is None else (key_digest(key) if key else '')
+    digest = digest or ''
+    if not chain:
+        # No members means no pool: keeping the key would publish a credential
+        # whose only possible answer is 503.
+        return None
+    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+        raise RegistryError('pool: key digest must be 64 lowercase hex characters')
+    if not isinstance(chain, (list, tuple)):
+        raise RegistryError('pool: chain must be a list of account ids')
+    if len(chain) > MAX_CHAIN:
+        raise RegistryError('pool: chain holds at most %d accounts' % MAX_CHAIN)
+    seen = set()
+    ordered = []
+    for entry in chain:
+        _account_id(entry, 'pool chain')
+        if entry in seen:
+            raise RegistryError('pool: chain names %r twice' % entry)
+        seen.add(entry)
+        ordered.append(entry)
+    return {'key_sha256': digest, 'chain': ordered}
+
+
 def validate(doc):
     """Validate a whole document and return it unchanged.
 
@@ -109,6 +159,10 @@ def validate(doc):
     component fails closed on it (the relay rejects all keys, the watchdog
     reports that there is nothing to watch). That is preferable to refusing to
     write the first account into a freshly installed registry.
+
+    A pool chain may only name accounts the document holds: a typo would
+    otherwise be a permanently unreachable chain member whose failure only shows
+    up as missing quota at the worst possible moment.
     """
     if not isinstance(doc, dict):
         raise RegistryError('registry root must be an object')
@@ -143,6 +197,22 @@ def validate(doc):
                 raise RegistryError('accounts %r and %r share one client key'
                                     % (seen_key[digest], account_id))
             seen_key[digest] = account_id
+    pool = doc.get('pool')
+    if pool is not None:
+        checked = pool_doc(key_sha256=(pool or {}).get('key_sha256', ''),
+                           chain=(pool or {}).get('chain') or ())
+        if checked is not None:
+            if checked['chain'] and not accounts:
+                raise RegistryError('pool: chain cannot be non-empty while there are no accounts')
+            missing = [member for member in checked['chain'] if member not in accounts]
+            if missing:
+                raise RegistryError('pool: chain names unknown account(s) %s'
+                                    % ','.join(missing))
+            # One key, one route: the system key must not be an account key, or
+            # the same credential would mean two different things.
+            if checked['key_sha256'] in seen_key:
+                raise RegistryError('pool: the system key is also the key of account %r'
+                                    % seen_key[checked['key_sha256']])
     return doc
 
 
@@ -186,6 +256,20 @@ def dump(path, doc):
             os.unlink(tmp)
 
 
+def chain_of(doc):
+    """The pool chain as a list of account ids (empty when no pool is set)."""
+    pool = (doc or {}).get('pool') or {}
+    chain = pool.get('chain')
+    return list(chain) if isinstance(chain, list) else []
+
+
+def pool_digest(doc):
+    """The system-key digest, or '' when no pool is configured."""
+    pool = (doc or {}).get('pool') or {}
+    digest = pool.get('key_sha256')
+    return digest if isinstance(digest, str) else ''
+
+
 def index_by_key(doc):
     """{key digest: account id} — the relay's routing table."""
     return {entry['key_sha256']: account_id for account_id, entry in doc['accounts'].items()}
@@ -202,6 +286,33 @@ def account_for_key(doc, key):
     if not key:
         return None
     return index_by_key(doc).get(key_digest(key))
+
+
+def client_key_path(account_id, directory=None):
+    """Where an account's client key is expected to live.
+
+    Only an account id that already passed `_ID_RE` can produce a path, so the
+    result can never escape the key directory.
+    """
+    _account_id(account_id, 'key path')
+    return os.path.join(directory or _KEY_DIR, 'key.' + account_id)
+
+
+def client_key(account_id, directory=None):
+    """The account's plaintext client key, or None when unavailable.
+
+    Read on every pool call rather than cached: key rotation is a file rewrite,
+    and a cached copy would keep presenting a retired credential until a restart.
+    The file is small and the OS page cache makes the read cheap; a missing or
+    unreadable file degrades to "this member cannot be called" rather than raising
+    on the request path.
+    """
+    try:
+        with open(client_key_path(account_id, directory), encoding='utf-8') as handle:
+            value = handle.read().strip()
+    except (OSError, UnicodeError):
+        return None
+    return value or None
 
 
 def account_for_token(doc, token):
@@ -222,6 +333,24 @@ def add_account(doc, account_id, entry):
     accounts = dict(doc.get('accounts') or {})
     accounts[account_id] = entry
     result = {'version': VERSION, 'accounts': accounts}
+    if doc.get('pool') is not None:
+        result['pool'] = doc['pool']
+    return result
+
+
+def set_pool(doc, chain, key=None, keep_key=True):
+    """Return `doc` with the pool chain (and optionally its key) replaced.
+
+    `chain` is the full, ordered list of account ids. Passing an empty chain
+    removes the pool entirely, which is the only way to un-publish the system
+    key: a key with no members could only ever answer 503.
+    """
+    result = {'version': VERSION, 'accounts': dict(doc.get('accounts') or {})}
+    current = doc.get('pool') or {}
+    digest = key_digest(key) if key else (current.get('key_sha256', '') if keep_key else '')
+    pool = pool_doc(key_sha256=digest, chain=chain)
+    if pool is not None:
+        result['pool'] = pool
     return result
 
 
@@ -271,6 +400,98 @@ def _list(args):
             'set' if entry['key_sha256'] else 'unset',
             'set' if entry['cnb_token'] else 'unset',
             ' reg_token=set' if entry['reg_token'] else ' reg_token=unset'))
+    chain = chain_of(doc)
+    if chain:
+        print('pool         key=%s chain=%s'
+              % ('set' if pool_digest(doc) else 'unset', '>'.join(chain)))
+    else:
+        print('pool         unset')
+
+
+def _pool_state_path(args):
+    """The state file a CLI verb should use (None means the module default)."""
+    return args.state or _pool_mod().DEFAULT_STATE_PATH
+
+
+def _pool_mod():
+    """Import `cnb_pool`, which ships beside this module.
+
+    The CLI is installed both in /opt/cnb-imgre (on the service's PYTHONPATH) and
+    as /usr/local/bin/cnb_accounts.py (run directly, with no PYTHONPATH), so the
+    sibling directory is added explicitly rather than assumed.
+    """
+    try:
+        import cnb_pool
+        return cnb_pool
+    except ImportError:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import cnb_pool
+        return cnb_pool
+
+
+def _put_pool(args):
+    """Set the system key and/or the ordered chain (one writer, atomic)."""
+    doc = load(args.path) if os.path.exists(args.path) else {'version': VERSION, 'accounts': {}}
+    if args.chain is not None:
+        chain = [part.strip() for part in args.chain.split(',') if part.strip()]
+    else:
+        chain = chain_of(doc)
+    # An omitted --chain inherits the current one; an explicitly empty --chain
+    # is how an operator removes the pool, so it must not read as "not given".
+    if args.chain is None and args.key_file is None:
+        raise RegistryError('nothing to do: pass --chain and/or --key-file')
+    key = _read_secret(args.key_file, '--key-file') if args.key_file else None
+    updated = set_pool(doc, chain, key=key, keep_key=key is None)
+    dump(args.path, updated)
+    chain = chain_of(updated)
+    if not chain:
+        # Removing every member removes the pool; say so instead of leaving the
+        # caller to infer it from the printed line.
+        print('pool removed (empty chain)')
+    else:
+        print('stored pool (chain=%s key=%s)'
+              % ('>'.join(chain), 'set' if pool_digest(updated) else 'unset'))
+
+
+def _rotate_pool(args):
+    """Set which chain member is in use now, without touching priority."""
+    pool = _pool_mod()
+    doc = load(args.path)
+    chain = chain_of(doc)
+    if not chain:
+        raise RegistryError('pool is not configured; run put-pool first')
+    state = _pool_state_path(args)
+    if args.id is not None:
+        if args.id not in chain:
+            raise RegistryError('account %r is not in the pool chain (%s)'
+                                % (args.id, '>'.join(chain)))
+        active = args.id
+    else:
+        active = pool.next_member(chain, pool.load_state(state))
+    if not pool.save_state(active, state):
+        raise RegistryError('cannot write pool state %s' % state)
+    print('pool active account: %s (chain=%s)' % (active, '>'.join(chain)))
+
+
+def _show_pool(args):
+    """Print the pool configuration plus the account currently in use."""
+    pool = _pool_mod()
+    doc = load(args.path)
+    chain = chain_of(doc)
+    if not chain:
+        print('pool: not configured')
+        return
+    active = pool.load_state(_pool_state_path(args))
+    print('chain:  %s' % ' > '.join(chain))
+    print('key:    %s' % ('set' if pool_digest(doc) else 'unset'))
+    if not active:
+        print('active: %s (chain head; nothing has failed over yet)' % chain[0])
+    elif active not in chain:
+        print('active: %s (no longer a member; the head is used)' % active)
+    else:
+        print('active: %s' % active)
 
 
 def _hash(args):
@@ -296,6 +517,22 @@ def main(argv=None):
 
     listing = sub.add_parser('list', help='show accounts without secrets')
     listing.set_defaults(func=_list)
+
+    put_pool = sub.add_parser('put-pool', help='set the system key and/or the priority chain')
+    put_pool.add_argument('--key-file', help='file holding the system key (plaintext is never stored)')
+    put_pool.add_argument('--chain', help='comma-separated account ids, highest priority first '
+                                        '(empty string removes the pool)')
+    put_pool.set_defaults(func=_put_pool)
+
+    show_pool = sub.add_parser('show-pool', help='print the chain and the account in use')
+    show_pool.add_argument('--state', default=None, help='pool state file')
+    show_pool.set_defaults(func=_show_pool)
+
+    rotate = sub.add_parser('rotate-pool', help='change which chain member is in use')
+    rotate.add_argument('--id', help='account id to use from now on')
+    rotate.add_argument('--next', action='store_true', help='step to the next member (default)')
+    rotate.add_argument('--state', default=None, help='pool state file')
+    rotate.set_defaults(func=_rotate_pool)
 
     hashing = sub.add_parser('hash', help='print the digest of a client key (diagnostics)')
     hashing.add_argument('--key-file', required=True)

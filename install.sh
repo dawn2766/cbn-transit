@@ -76,6 +76,9 @@ install -m 755 "$SRC_DIR/deploy/imgsanitize.py"    /opt/cnb-imgre/imgsanitize.py
 install -m 755 "$SRC_DIR/deploy/cnb-register.py"   /opt/cnb-imgre/cnb-register.py
 install -m 644 "$SRC_DIR/deploy/image_budget.py"   /opt/cnb-imgre/image_budget.py
 install -m 644 "$SRC_DIR/deploy/cnb_accounts.py"   /opt/cnb-imgre/cnb_accounts.py
+# The pool's quota detection and cursor live in their own module; both the relay
+# and the CLI import it by path, so it must sit beside them.
+install -m 644 "$SRC_DIR/deploy/cnb_pool.py"       /opt/cnb-imgre/cnb_pool.py
 
 say "3/8 installing register service"
 install -d -m 700 /etc/cnb-ai /etc/cnb-ai/config
@@ -174,7 +177,6 @@ curl -sf --max-time 5 http://127.0.0.1:9004/healthz >/dev/null && echo "relay :9
 systemctl is-active cnb-register cnb-imgsanitize nginx
 echo
 python3 /usr/local/bin/cnb_accounts.py --path "$ACCOUNTS" list || true
-
 cat <<EOF
 
 ----------------------------------------------------------------

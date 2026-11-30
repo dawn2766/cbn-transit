@@ -6,6 +6,13 @@ account (see cnb_accounts.py); that account's workspace is the upstream, and the
 key is forwarded unchanged so each workspace stays the authority on its own key.
 An unknown key is refused here, before any upstream is contacted.
 
+The registry may also publish one **system key** over a *pool*: an ordered chain
+of accounts whose AI credits are spent in priority order. A request carrying the
+system key goes to the account currently in use; only an "AI credits exhausted"
+refusal moves it to the next chain member, and the move is remembered so later
+requests keep using the account that answered. Other refusals, and transport
+failures, never switch accounts. Both key kinds share this one address.
+
 Reuse upload admission for bounded JSON/image processing. Image targets are
 planned before decoding; a single codec pass precedes oldest-first omission.
 Healthy bodies pass through unchanged. Request buffers are released before
@@ -22,6 +29,7 @@ memory; if it cannot be admitted, the original error is returned. No transport o
 5xx replay. Workspace redirects/recycle-style auth errors become retryable 503.
 """
 import http.client
+import hmac
 import io
 from http.client import HTTPException, IncompleteRead
 import json
@@ -39,6 +47,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cnb_accounts
+import cnb_pool
 from image_budget import (GATEWAY_BODY_BYTES, WIRE_MARGIN_BYTES, RequestImageLimit,
                           dump as _dump, reduce_images, wire_size)
 
@@ -54,6 +63,7 @@ def _positive_int_env(name, default):
 
 CONF = {
     'accounts': os.environ.get('CNB_ACCOUNTS_FILE', cnb_accounts.DEFAULT_PATH),
+    'pool_state': os.environ.get('CNB_POOL_STATE_FILE', cnb_pool.DEFAULT_STATE_PATH),
     'listen_host': '127.0.0.1',
     'listen_port': 9004,
     'body_buffer_bytes': _positive_int_env('CNB_RELAY_BODY_BUFFER_BYTES', 512 * 1024 * 1024),
@@ -181,7 +191,7 @@ def note(message):
 # closed: no account means no upstream, never a fallback to another account.
 # ---------------------------------------------------------------------------
 _registry_lock = threading.Lock()
-_registry = {'stamp': False, 'doc': None, 'by_key': {}}
+_registry = {'stamp': False, 'doc': None, 'by_key': {}, 'pool_digest': '', 'pool': ()}
 
 
 def registry():
@@ -194,11 +204,14 @@ def registry():
             doc = cnb_accounts.load(CONF['accounts'])
         except cnb_accounts.RegistryError as exc:
             note('accounts unusable: %s' % exc)
-            _registry.update(stamp=stamp, doc=None, by_key={})
+            _registry.update(stamp=stamp, doc=None, by_key={}, pool_digest='', pool=())
             return None
-        _registry.update(stamp=stamp, doc=doc, by_key=cnb_accounts.index_by_key(doc))
-        note('accounts loaded: %d account(s): %s'
-             % (len(doc['accounts']), ','.join(sorted(doc['accounts']))))
+        _registry.update(stamp=stamp, doc=doc, by_key=cnb_accounts.index_by_key(doc),
+                         pool_digest=cnb_accounts.pool_digest(doc),
+                         pool=tuple(cnb_accounts.chain_of(doc)))
+        note('accounts loaded: %d account(s): %s%s'
+             % (len(doc['accounts']), ','.join(sorted(doc['accounts'])),
+                ' pool=%s' % '>'.join(_registry['pool']) if _registry['pool'] else ''))
         return doc
 
 
@@ -212,15 +225,212 @@ def bearer_token(header):
     return header.strip() if len(parts) == 1 else ''
 
 
-def resolve_account(key):
-    """(account_id, entry) for a client key, or None when the key is unknown."""
+def resolve_route(key):
+    """Route a client key: a one-account route, a pool route, or None.
+
+    Returns ``('account', account_id, entry)`` for an account key and
+    ``('pool', '', pool)`` for the system key, where `pool` is a ``_PoolRoute``.
+    The digest lookup leaks only "is this key known".
+    """
     if not key:
         return None
     if registry() is None:
         return None
+    digest = cnb_accounts.key_digest(key)
     with _registry_lock:
-        account_id = _registry['by_key'].get(cnb_accounts.key_digest(key))
-        return (account_id, _registry['doc']['accounts'][account_id]) if account_id else None
+        account_id = _registry['by_key'].get(digest)
+        if account_id:
+            return 'account', account_id, _registry['doc']['accounts'][account_id]
+        if _registry['pool_digest'] and digest == _registry['pool_digest']:
+            return 'pool', '', _PoolRoute(_registry['pool'],
+                                          _registry['doc']['accounts'])
+    return None
+
+
+class _Targets(list):
+    """The ordered accounts one request may use, head first.
+
+    A plain list would do, except two facts have to travel with it:
+
+    * ``head`` is the chain's highest-priority member. After a full pass of
+      exhausted accounts the cursor resets to it, so a monthly allowance reset
+      recovers the top account instead of the last one tried.
+    * ``pooled`` says the caller presented the *system* key rather than an
+      account key. Only then must the relay substitute each member's own key:
+      an account-key caller's credential is forwarded unchanged, which is the
+      single-account invariant the whole relay depends on.
+    """
+
+    __slots__ = ('head', 'pooled')
+
+    def __init__(self, pairs, head, pooled=False):
+        super().__init__(pairs)
+        self.head = head
+        self.pooled = pooled
+
+
+class _PoolRoute:
+    """The pool's per-request view: the chain, and the accounts it names.
+
+    Built from the already-validated registry snapshot, so every member has an
+    entry. The chain is snapshotted as a tuple: the registry can be reloaded by a
+    later request while this one is still failing over, and a route that changed
+    length mid-request would either skip or repeat a member.
+    """
+
+    __slots__ = ('chain', 'entries')
+
+    def __init__(self, chain, accounts):
+        self.chain = chain
+        self.entries = {account_id: accounts[account_id] for account_id in chain}
+
+    def __bool__(self):
+        return bool(self.chain)
+
+
+# ---------------------------------------------------------------------------
+# Pool cursor
+#
+# Which chain member is in use is runtime state, not configuration: it changes on
+# its own when an account runs out, and writing it into accounts.json would be a
+# registry write on the request path (racing the registration service, and
+# invalidating every other account's routing snapshot). It lives in its own small
+# file, re-read by mtime, and defaults to the head of the chain when absent.
+#
+# The whole point of remembering it is that after a switch, *every* later request
+# must keep using the account that answered -- including one from a different
+# client carrying the same system key.
+# ---------------------------------------------------------------------------
+_cursor_lock = threading.Lock()
+_cursor = {'stamp': False, 'active': ''}
+
+
+def active_account(chain):
+    """The chain member currently in use, starting at the head when unset."""
+    if not chain:
+        return ''
+    path = CONF['pool_state']
+    stamp = cnb_pool.state_stamp(path)
+    with _cursor_lock:
+        if stamp != _cursor['stamp']:
+            _cursor.update(stamp=stamp, active=cnb_pool.load_state(path))
+        remembered = _cursor['active']
+    return remembered if remembered in chain else chain[0]
+
+
+def remember_active(account_id):
+    """Persist the pool cursor; failures are logged, never raised.
+
+    The cursor only optimizes "which member to try first"; the chain is still
+    authoritative, and the next request starts at the head if this write failed.
+    """
+    if not account_id:
+        return
+    path = CONF['pool_state']
+    if not cnb_pool.save_state(account_id, path):
+        note('pool cursor not written to %s (read-only?); next request uses the head'
+             % path)
+    with _cursor_lock:
+        _cursor.update(stamp=cnb_pool.state_stamp(path), active=account_id)
+
+
+# ---------------------------------------------------------------------------
+# Pool operator interface
+#
+# The settings page needs to show which organization is being spent right now and
+# to change both that choice and the priority order. Those are the only two
+# writable facts, and both are authorized by *the system key itself*: whoever may
+# spend the pool may also steer it, and nobody else can reach the endpoint.
+#
+# The org name is derived from the account's repo slug (`<org>/<repo>`), because
+# that is already the account's identity everywhere else in this deployment. No
+# extra registry field is introduced just for a label.
+# ---------------------------------------------------------------------------
+_ADMIN_BODY_BYTES = 8 * 1024
+_registry_write_lock = threading.Lock()
+
+
+def account_org(entry):
+    """The CNB organization that meters one account, or '' when unknown."""
+    repo = (entry or {}).get('repo') or ''
+    return repo.split('/', 1)[0] if '/' in repo else ''
+
+
+def pool_view(doc=None):
+    """The pool as the settings page sees it, or None when no pool exists."""
+    doc = registry() if doc is None else doc
+    if doc is None:
+        return None
+    chain = cnb_accounts.chain_of(doc)
+    if not chain:
+        return None
+    active = active_account(chain)
+    accounts = []
+    for position, account_id in enumerate(chain, 1):
+        entry = doc['accounts'].get(account_id) or {}
+        accounts.append({
+            'account': account_id,
+            'org': account_org(entry),
+            'priority': position,
+            'active': account_id == active,
+            'registered': bool(entry.get('upstream')),
+        })
+    return {'ok': True, 'active': active, 'accounts': accounts}
+
+
+def apply_pool_change(payload):
+    """Apply one operator edit and return ``(status, body)``.
+
+    Both fields are optional; whatever is supplied is validated against the
+    registry before anything is written, so a bad request can never leave the pool
+    pointing at an account that does not exist.
+    """
+    doc = registry()
+    if doc is None:
+        return 503, {'ok': False, 'error': 'registry-unavailable'}
+    chain = cnb_accounts.chain_of(doc)
+    if not chain:
+        return 503, {'ok': False, 'error': 'pool-not-configured'}
+
+    wanted = payload.get('chain')
+    if wanted is not None:
+        if not isinstance(wanted, list) or not wanted:
+            return 400, {'ok': False, 'error': 'bad-chain'}
+        if not all(isinstance(item, str) for item in wanted):
+            return 400, {'ok': False, 'error': 'bad-chain'}
+        if len(set(wanted)) != len(wanted):
+            return 400, {'ok': False, 'error': 'duplicate-account'}
+        unknown = [item for item in wanted if item not in doc['accounts']]
+        if unknown:
+            return 400, {'ok': False, 'error': 'unknown-account'}
+        chain = list(wanted)
+
+    active = payload.get('active')
+    if active is not None:
+        if not isinstance(active, str) or active not in chain:
+            return 400, {'ok': False, 'error': 'unknown-account'}
+    else:
+        active = active_account(chain)
+
+    if chain != cnb_accounts.chain_of(doc):
+        # Re-read under the lock so a registration that landed since our snapshot
+        # is preserved, then replace only the pool block.
+        with _registry_write_lock:
+            current = registry()
+            if current is None:
+                return 503, {'ok': False, 'error': 'registry-unavailable'}
+            updated = cnb_accounts.set_pool(current, chain)
+            try:
+                cnb_accounts.dump(CONF['accounts'], updated)
+            except (OSError, cnb_accounts.RegistryError) as exc:
+                note('pool chain not written: %s' % exc)
+                return 503, {'ok': False, 'error': 'write-failed'}
+            note('pool chain updated: %s' % '>'.join(chain))
+        # Force the next request to re-read the registry it just replaced.
+        with _registry_lock:
+            _registry.update(stamp=False)
+    remember_active(active)
+    return 200, pool_view()
 
 
 def upstream_base(entry):
@@ -268,6 +478,12 @@ def body_limit(base):
 # and let the cached value expire back to a fresh probe.
 _REMEMBERED_LIMIT_FLOOR = 1 * 1024 * 1024
 _REMEMBERED_LIMIT_TTL = 60.0
+
+# Statuses this relay buffers instead of streaming: 3xx is a recycle signal and
+# 401 may be one too; 400/402/403/413 can carry "out of AI credits", and 400/413
+# already had to be read for the tool-pair retry and the remembered body cap.
+# Everything else streams untouched.
+_BUFFERED_STATUS = frozenset((301, 302, 303, 307, 308, 400, 401, 402, 403, 413))
 
 
 def remember_limit(base, payload):
@@ -732,36 +948,101 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _route(self):
-        """(account_id, base) for this request's credential, or None on an unknown key.
+        """The route this request's credential selects, or None on an unknown key.
 
         The key picks the account; an unknown key is refused here so no request
-        ever reaches a workspace that does not own it. `base` is empty when the
-        account has no registered workspace yet; callers answer that separately,
-        because it is a retryable availability problem, not a bad key.
+        ever reaches a workspace that does not own it.
         """
-        routed = resolve_account(bearer_token(self.headers.get('Authorization', ''))
-                                 or bearer_token(self.headers.get('x-api-key', '')))
-        if routed is None:
-            return None
-        account_id, account = routed
-        return account_id, upstream_base(account)
+        return resolve_route(bearer_token(self.headers.get('Authorization', ''))
+                             or bearer_token(self.headers.get('x-api-key', '')))
+
+    def _pool_targets(self, route):
+        """The ordered candidates for this request, the active account first.
+
+        A member with no registered workspace cannot be called at all: that is a
+        configuration state, not a refusal from an account, so it is skipped
+        rather than counted as a failover. At most one pass is returned --
+        retrying a round of known-spent accounts would only repeat the refusals.
+        """
+        active = active_account(route.chain)
+        order = cnb_pool.rotation(route.chain, active)
+        targets = []
+        for account_id in order:
+            base = upstream_base(route.entries[account_id])
+            if base:
+                targets.append((account_id, base))
+            else:
+                note('pool member %r has no registered workspace; skipped' % account_id)
+        # `route.chain[0]` is the highest-priority member, which is where the
+        # cursor belongs whenever no account is usable.
+        return _Targets(targets, route.chain[0], pooled=True)
 
     def _require_route(self):
-        """(account_id, base) or None after answering the error itself."""
+        """(account_id, [(account_id, base), ...]) or None after answering the error.
+
+        The first candidate is the account to send to now; the rest are the
+        failover order. An account route has exactly one candidate.
+        """
         routed = self._route()
         if routed is None:
             self._invalid_key()
             return None
-        account_id, base = routed
-        if not base:
-            note('account %r has no registered workspace' % account_id)
-            self._unavailable('account %r has no registered workspace; retry shortly' % account_id)
+        if routed[0] == 'account':
+            _, account_id, entry = routed
+            base = upstream_base(entry)
+            if not base:
+                note('account %r has no registered workspace' % account_id)
+                self._unavailable('account %r has no registered workspace; retry shortly' % account_id)
+                return None
+            return account_id, _Targets([(account_id, base)], account_id)
+        targets = self._pool_targets(routed[2])
+        if not targets:
+            note('pool has no account with a registered workspace')
+            self._unavailable('no pool account has a registered workspace; retry shortly')
             return None
-        return routed
+        return targets[0][0], targets
+
+    def _quota_failover(self, account_id, next_account):
+        """Record a switch: the pool now uses `next_account` for every request.
+
+        Writing the cursor before the retry means a client that gives up mid-
+        failover still leaves the pool on the account that answered next time.
+        """
+        note('pool switch %s -> %s (AI credits exhausted)' % (account_id, next_account))
+        remember_active(next_account)
+
+    @staticmethod
+    def _credential_headers(headers, account_id, pooled):
+        """The headers to send for one attempt.
+
+        An account-key caller's own credential is forwarded unchanged: each
+        workspace remains the last authority on its own key, and the relay never
+        substitutes one. A pool caller sent the system key, which no workspace
+        accepts, so each attempt must present that member's own key instead.
+
+        A member whose key file is missing or unreadable cannot be called; that
+        is reported as an unavailable account rather than silently sending a
+        credential that is certain to be refused.
+        """
+        if not pooled:
+            return headers
+        key = cnb_accounts.client_key(account_id)
+        if not key:
+            note('pool member %r has no readable client key; skipped' % account_id)
+            return None
+        substituted = dict(headers)
+        if 'Authorization' in substituted:
+            substituted['Authorization'] = 'Bearer ' + key
+        if 'x-api-key' in substituted:
+            substituted['x-api-key'] = key
+        return substituted
 
     def do_GET(self):
-        if self.path.split('?')[0] == '/healthz':
+        path = self.path.split('?')[0]
+        if path == '/healthz':
             return self._send(200, b'ok', 'text/plain')
+        if path == '/pool/state':
+            return self._pool_state()
         return self._forward('GET')
 
     def do_HEAD(self):
@@ -772,12 +1053,73 @@ class Handler(BaseHTTPRequestHandler):
         return self._forward('HEAD')
 
     def do_POST(self):
-        if self.path.split('?')[0] == '/v1/chat/completions':
+        path = self.path.split('?')[0]
+        if path == '/pool/state':
+            return self._pool_update()
+        if path == '/v1/chat/completions':
             return self._post_completions()
         # Anthropic /v1/messages and /v1/messages/count_tokens are forwarded to
         # the account's workspace like any other path: the workspace proxy owns
         # that protocol, and the relay only selects the account.
         return self._forward('POST')
+
+    # -- pool operator interface -------------------------------------------
+
+    def _pool_authorized(self):
+        """Whether this request carries the system key of a configured pool.
+
+        The comparison is a digest compare, exactly like account key routing, so
+        a request learns only "is this key the pool key".
+        """
+        doc = registry()
+        if doc is None:
+            return False
+        digest = cnb_accounts.pool_digest(doc)
+        if not digest:
+            return False
+        key = (bearer_token(self.headers.get('Authorization', ''))
+               or bearer_token(self.headers.get('x-api-key', '')))
+        if not key:
+            return False
+        return hmac.compare_digest(cnb_accounts.key_digest(key), digest)
+
+    def _pool_refuse(self):
+        return self._send(401, _dump({'ok': False, 'error': 'invalid api key'}),
+                          'application/json', {'Cache-Control': 'no-store'})
+
+    def _pool_state(self):
+        """Report the priority order and which member is spending credits now."""
+        self.close_connection = True
+        if not self._pool_authorized():
+            return self._pool_refuse()
+        view = pool_view()
+        if view is None:
+            return self._send(503, _dump({'ok': False, 'error': 'pool-not-configured'}),
+                              'application/json', {'Cache-Control': 'no-store'})
+        return self._send(200, _dump(view), 'application/json', {'Cache-Control': 'no-store'})
+
+    def _pool_update(self):
+        """Change the priority order and/or the member in use."""
+        self.close_connection = True
+        if not self._pool_authorized():
+            return self._pool_refuse()
+        try:
+            length = int(self.headers.get('Content-Length', '0') or 0)
+        except ValueError:
+            return self._json_error(400, 'invalid Content-Length')
+        if length <= 0 or length > _ADMIN_BODY_BYTES:
+            return self._json_error(400, 'invalid pool request body')
+        try:
+            payload = json.loads(self.rfile.read(length))
+        except (OSError, socket.timeout):
+            return self._json_error(408, 'request body read timed out')
+        except (ValueError, UnicodeError):
+            return self._json_error(400, 'invalid pool request body')
+        if not isinstance(payload, dict):
+            return self._json_error(400, 'invalid pool request body')
+        status, body = apply_pool_change(payload)
+        return self._send(status, _dump(body), 'application/json',
+                          {'Cache-Control': 'no-store'})
 
     def _forward(self, method):
         """Pass a non-completion request to the account's workspace unchanged.
@@ -787,11 +1129,15 @@ class Handler(BaseHTTPRequestHandler):
         same key rather than through one shared upstream. Completion bodies get
         the admission, fingerprint and image treatment in `_post_completions`;
         everything here is forwarded byte-exact.
+
+        On the pool route a quota refusal moves to the next chain member exactly
+        as it does for completions: the refusal produced no answer, so resending
+        is safe even for POST /v1/messages.
         """
         routed = self._require_route()
         if routed is None:
             return
-        account_id, base = routed
+        account_id, targets = routed
         headers = {key: self.headers[key] for key in
                    ('Authorization', 'Content-Type', 'Accept', 'User-Agent',
                     'x-api-key', 'anthropic-version', 'anthropic-beta')
@@ -839,11 +1185,75 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json_error(408, 'request body read timed out')
                     if len(body) != length:
                         return self._json_error(400, 'incomplete request body')
-        response = open_upstream(base + self.path, body, headers, method=method)
-        if response is None:
-            note('upstream unavailable account=%s path=%s' % (account_id, self.path))
+        pooled = getattr(targets, 'pooled', False)
+        for index, (account_id, base) in enumerate(targets):
+            attempt_headers = self._credential_headers(headers, account_id, pooled)
+            if attempt_headers is None:
+                continue
+            response = open_upstream(base + self.path, body, attempt_headers, method=method)
+            if response is None:
+                note('upstream unavailable account=%s path=%s' % (account_id, self.path))
+                return self._unavailable()
+            if response.status not in _BUFFERED_STATUS:
+                return self._handle_response(response, base, account_id)
+            # Buffer the refusal: a pool needs to read "out of credits" before it
+            # can decide to switch, and the recycle/cap answers below need the
+            # body anyway. Refusal bodies are small.
+            try:
+                buffered = (response.status, response.read(65536))
+            finally:
+                response.close()
+            if not self._quota_switch(account_id, buffered, targets, index):
+                return self._handle_response(response, base, account_id, buffered)
+
+    def _handle_response(self, resp, base, account_id='', buffered=None):
+        """Answer one upstream outcome, streaming a live 2xx/5xx as it arrives.
+
+        `resp` is either a live response or a `(status, payload)` pair the caller
+        already read (a pool may also have inspected it). `buffered` carries that
+        pair when `resp` is a live response whose body was already consumed. All
+        three spellings answer identically, which is what keeps the single-account
+        route's behaviour byte-for-byte what it was before the pool existed.
+        """
+        if buffered is None and isinstance(resp, tuple):
+            buffered = resp
+        if buffered is None and resp.status not in _BUFFERED_STATUS:
+            return self._relay(resp)
+        if buffered is None:
+            try:
+                buffered = (resp.status, resp.read(65536))
+            finally:
+                resp.close()
+        status, payload = buffered
+        if 300 <= status < 400:
+            note('workspace redirect -> 503 account=%s' % (account_id or '-'))
             return self._unavailable()
-        return self._handle_response(response, base, account_id)
+        if status == 401 and is_stale_auth(payload) and not upstream_alive(base):
+            note('recycle auth error -> 503 account=%s' % (account_id or '-'))
+            return self._unavailable()
+        return self._send(status, payload, 'application/json')
+
+    def _quota_switch(self, account_id, buffered, targets, index):
+        """Move the pool on when this refusal is 'no AI credits left'.
+
+        Returns True when the caller should try the next chain member. A refusal
+        that is not about credits -- or one that arrives after every member has
+        been tried -- is answered as-is: the pool never retries a spent round.
+        """
+        status, payload = buffered
+        if not cnb_pool.quota_exhausted(status, payload):
+            return False
+        if index + 1 >= len(targets):
+            # Every member refused. No account is "in use" now, so leave the
+            # cursor back at the member this pass started from: when a monthly
+            # allowance resets, the next request must retry the highest-priority
+            # account rather than begin with whichever one happened to be last.
+            note('pool exhausted: all %d chain member(s) answered out of AI credits'
+                 % len(targets))
+            remember_active(targets.head)
+            return False
+        self._quota_failover(account_id, targets[index + 1][0])
+        return True
 
     def _read_chunked(self, limit, reservation):
         # BytesIO.getvalue() shares its immutable storage on supported CPython;
@@ -904,7 +1314,8 @@ class Handler(BaseHTTPRequestHandler):
         routed = self._require_route()
         if routed is None:
             return
-        account_id, base = routed
+        account_id, targets = routed
+        base = targets[0][1]
         limit = min(body_limit(base), CONF['body_buffer_bytes'])
 
         if not transfer and length > limit:
@@ -935,24 +1346,28 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json_error(400, 'incomplete request body')
             headers = {key: self.headers[key] for key in
                        ('Authorization', 'Content-Type', 'Accept', 'User-Agent') if self.headers.get(key)}
-            outcome = self._prepare_response(body, reservation, base, limit, headers)
+            outcome = self._prepare_response(body, reservation, targets[0][1], limit, headers,
+                                             targets=targets if len(targets) > 1 else None)
             body = None
             reservation.release()
             reservation = None
             if outcome is None:
                 return self._unavailable()
-            if isinstance(outcome, tuple):
-                status, payload = outcome
-                return self._send(status, payload, 'application/json',
-                                  {'Retry-After': '2'} if status == 503 else None)
-            return self._handle_response(outcome, base, account_id)
+            return self._handle_response(outcome, targets[0][1], targets[0][0])
         finally:
             body = None
             if reservation is not None:
                 reservation.release()
 
-    def _prepare_response(self, body, reservation, base, limit, headers):
-        """Prepare and forward one admitted body.
+    def _prepare_response(self, body, reservation, base, limit, headers, targets=None):
+        """Prepare one admitted body, then send it to the account(s) it may use.
+
+        `base` is the account to use first; `targets` is the whole failover order
+        and is None on the single-account route, where there is nowhere to fail
+        over to. The body is prepared **once** for the entire pass: preparation
+        is a pure function of the client's bytes and is the expensive half of the
+        request, so redoing it per account would make a switch cost milliseconds
+        and could hand an already-rewritten body to `prepare_client_body` twice.
 
         `limit` is the workspace's advertised upload capacity; it only bounds the
         later tool-pairing repair. The JSON rewrite pass is bounded by the fixed
@@ -975,38 +1390,52 @@ class Handler(BaseHTTPRequestHandler):
             note('image budget input_bytes=%d output_bytes=%d images=%d compressed=%d omitted=%d ms=%d'
                  % (input_bytes, len(body), stats['images'], stats['compressed'], stats['removed'],
                     (time.monotonic() - started) * 1000))
-        response = open_upstream(base + self.path, body, headers)
-        if response is None or response.status not in (400, 413):
-            return response
-        try:
-            payload = response.read(65536)
-            status = response.status
-        finally:
-            response.close()
-        if status == 413:
-            remember_limit(base, payload)
-        elif is_parameter_refusal(status, payload):
-            repaired = repaired_body(body, limit, reservation)
-            if repaired != body:
-                note('retry once after verified tool pairing repair input_bytes=%d output_bytes=%d'
-                     % (len(body), len(repaired)))
-                body = None
-                return open_upstream(base + self.path, repaired, headers)
-        return status, payload
+        order = targets or [(None, base)]
+        pooled = getattr(targets, 'pooled', False)
+        for index, (account_id, target_base) in enumerate(order):
+            attempt_headers = headers if account_id is None else self._credential_headers(
+                headers, account_id, pooled)
+            if attempt_headers is None:
+                continue
+            outcome = self._send_completion(body, reservation, target_base, limit, attempt_headers)
+            if account_id is None or not isinstance(outcome, tuple):
+                return outcome
+            if not self._quota_switch(account_id, outcome, order, index):
+                return outcome
+        return None
 
-    def _handle_response(self, resp, base, account_id=''):
-        if 300 <= resp.status < 400:
-            resp.close()
-            note('workspace redirect -> 503 account=%s' % (account_id or '-'))
-            return self._unavailable()
-        if resp.status == 401:
-            payload = resp.read(65536)
-            resp.close()
-            if is_stale_auth(payload) and not upstream_alive(base):
-                note('recycle auth error -> 503 account=%s' % (account_id or '-'))
-                return self._unavailable()
-            return self._send(401, payload, 'application/json')
-        return self._relay(resp)
+    def _send_completion(self, body, reservation, base, limit, headers):
+        """One attempt at one account: send, and settle buffered statuses locally.
+
+        Returns a response to relay, or a `(status, payload)` tuple for an error
+        this layer answers itself. A buffered status is read here because the
+        pool has to inspect it, and because both the 413 cap memory and the 11133
+        tool-pairing retry already needed its body.
+
+        The repaired retry is settled the same way: it is the *final* answer of
+        this attempt, so a pool must judge the retry's outcome, not the refusal
+        that provoked it.
+        """
+        attempt_body = body
+        for repaired in (False, True):
+            response = open_upstream(base + self.path, attempt_body, headers)
+            if response is None or response.status not in _BUFFERED_STATUS:
+                return response
+            try:
+                payload = response.read(65536)
+                status = response.status
+            finally:
+                response.close()
+            if not repaired and status == 413:
+                remember_limit(base, payload)
+            elif not repaired and is_parameter_refusal(status, payload):
+                attempt_body = repaired_body(body, limit, reservation)
+                if attempt_body != body:
+                    note('retry once after verified tool pairing repair input_bytes=%d output_bytes=%d'
+                         % (len(body), len(attempt_body)))
+                    continue
+            return status, payload
+        return None
 
     def _relay(self, resp):
         started = time.monotonic()

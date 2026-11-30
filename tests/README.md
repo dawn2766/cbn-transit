@@ -37,6 +37,7 @@ $env:PYTHONIOENCODING='utf-8'; $env:PYTHONUTF8='1'
 | 文件 | 覆盖对象 |
 |---|---|
 | `test_accounts.py` | `deploy/cnb_accounts.py` 注册表格式（只存 Key 摘要、Token 唯一、非法文档拒绝）+ `deploy/imgsanitize.py` 多账号路由（Key→账号、未知 Key 在读书之前 401、未注册账号 503、前转仍是客户端自己的 Key、注册表损坏时 fail closed）+ `cnb-register.py` 账号隔离 |
+| `test_pool.py` | 积分池：额度判据（402/errcode/中英文措辞 vs 11128/11133/413/限流/5xx 的区分）、链顺序与游标、见底才切号、切了就一直用、一轮见底不循环、其他错误不切、传输失败不切、成员缺工作区/缺 Key 被跳过、并发切换、注册表 `pool` 段校验、CLI `put-pool`/`rotate-pool`/`show-pool`、`/pool/state` 管理接口（系统级 Key 鉴权、改链、改当前账号、坏请求不写入） |
 | `test_imgsanitize.py` | `deploy/imgsanitize.py`：指纹中和、字节级透传、11133 单次配对修复、准入与预算（413/503/408）、`_BodyBuffers` 记账、chunked 透传、401/302→503、5xx 不重放、8 路并发流释放预算、装得下的请求体不跑编解码；`deploy/image_budget.py`：10 MiB 网关预算的压缩/省略、装得下即原样返回（大图/多图/头部不可读的图都不处理）、超预算时从最旧图开始删、`wire_size`/`_number_padding`；`_UpstreamPool` 与 `open_upstream` 连接复用 |
 | `test_register.py` | `deploy/cnb-register.py`：按 Token 定位账号、只改自己账号、候选健康检查、未知 Token 不写盘、注册接口的读超时 |
 | `test_watchdog.py` | `deploy/cnb-ai-watchdog.sh`：用假的 `curl`/API 驱动 `fake_death`、`list_running_info`、`probe_url`、锁占用；注册表→账号行解析（缺 repo/token 的账号不被监视） |
