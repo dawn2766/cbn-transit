@@ -202,6 +202,7 @@ month has since changed`（跨月失效）。后者无需处理。
 | `pool exhausted: all N chain member(s)` | 一轮都见底 | 已返回错误并把指针复位链头；等额度重置 |
 | `pool member 'x' has no registered workspace; skipped` | 该成员跳过 | 修那个账号 |
 | `pool member 'x' has no readable client key; skipped` | 缺 `/root/.cnb/key.x` | 补文件（600） |
+| `pool cursor not written` | `pool-state.json` 目录不可写或替换失败 | 当前进程仍记住新账号，但重启后会回到链头；修复目录权限并重新 `rotate-pool` |
 
 **切号只在「AI credits 用尽」时发生**：`11128`、`11133`、`413`、限流、5xx、传输失败一律不切。
 看到「池一直用同一个账号」是正常的，不是卡住。

@@ -182,14 +182,14 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 **积分池验收**：写入系统级 Key 后，先确认请求落在链头账号（`show-pool` 的
 `active` 一行），再让链头返回一次「AI credits 用尽」，确认 `pool switch` 日志
 出现、`pool-state.json` 的 `active` 与 `epoch` 都更新，且账号级 Key 仍然各自
-`200`。注意判据只认额度用尽，其它拒绝不会切号。
+`200`。注意判据只认额度用尽，其它拒绝不会切号。若日志出现 `pool cursor not written`，说明状态目录不可写：当前进程仍会记住新账号，但重启后回到链头，应按部署故障修复目录权限。
 
 ## 7. 密钥轮换顺序（按账号）
 
 顺序错了会出现“一把钥还活着、另一把已经死了”的中间态。**只影响被轮换的账号**，
 其它账号的 Key 全程不需要动。按这个顺序：
 
-1. **生成**：`openssl rand -hex 24`（`PROXY_KEY` 前面加 `sk-`）。
+1. **生成**：`openssl rand -hex 24`（`PROXY_KEY` 前面加 `sk-`）。首次安装时，`install.sh` 生成的 `register.env` 不会自动成为注册表账号；必须先执行 `put-account`，并把命令打印的 `reg_token` 配置到工作区，否则注册会返回 403。`register.env` 只用于旧版升级导入。
 2. **私密仓库先改** `proxy.yml`。
 3. **注册表**：`put-account --id <账号> --key-file <新 key 文件>`；
    轮换 `REG_TOKEN` 时同时给 `--reg-token <新值>`，并 `systemctl restart cnb-register`。
@@ -238,7 +238,8 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 | `UPSTREAM_PORT` | `9001` | cnb-register.py | 注册 URI 未带端口时的默认端口 |
 | `REGISTER_HEALTH_TIMEOUT` | `5` | cnb-register.py | 候选工作区 `/health` 探测超时（秒） |
 | `REGISTER_READ_TIMEOUT` | `10` | cnb-register.py | 读请求体超时（秒） |
-| `FIXED_URL`、`CNB_ACCOUNTS_FILE` | 见模板 | watchdog | 必填项；缺任一项直接 `exit 78`，不探测 |
+| `FIXED_URL` | 见模板 | watchdog | 必填；未设置直接 `exit 78`，不探测 |
+| `CNB_ACCOUNTS_FILE` | `/etc/cnb-ai/config/accounts.json` | watchdog | 默认路径；文件缺失直接 `exit 78`，已存在但读取/JSON 解析失败则 `exit 1` |
 | `FAKEDEATH_STOP_WAIT` | `5` | watchdog | stop 与 start 之间的等待（秒） |
 | `CNB_API`、`WATCHDOG_LOG`、`WATCHDOG_STATE_DIR`、`PYTHON` | 见模板 | watchdog | 平台基址、日志、状态目录、解释器 |
 

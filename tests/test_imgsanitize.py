@@ -33,6 +33,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
+if os.name == 'nt':
+    os.environ['CNB_TEST_ALLOW_UNLOCKED_REGISTRY'] = '1'
 # image_budget lives next to imgsanitize.py; importing the relay by path does
 # not put deploy/ on sys.path on its own.
 sys.path.insert(0, str(ROOT / 'deploy'))
@@ -93,7 +95,6 @@ def reset_relay_state():
 
 # The client key every routing test sends; it must exist in the registry.
 TEST_KEY = 'sk-offline-test-client-key'
-SECOND_KEY = 'sk-offline-test-second-key'
 
 
 class AccountRegistry:
@@ -532,6 +533,61 @@ class BodyBufferTests(RelayStateMixin, unittest.TestCase):
             self.assertEqual(buffers.used, 8)
             held.release()
             self.assertEqual(buffers.used, 0)
+
+    def test_fixed_length_message_post_uses_shared_admission(self):
+        buffers = relay._BodyBuffers()
+        body = b'{"model":"m","messages":[]}'
+        with (mock.patch.object(relay, '_body_buffers', buffers),
+              mock.patch.dict(relay.CONF, {'body_buffer_bytes': len(body)}),
+              registry_upstream('https://workspace'),
+              mock.patch.object(relay, 'body_limit', return_value=len(body))):
+            held = buffers.reserve(len(body))
+            handler = self.handler(body)
+            handler.path = '/v1/messages'
+            handler.do_POST()
+            self.assertEqual(handler._send.call_args.args[0], 503)
+            self.assertEqual(handler.rfile.read.call_count, 0)
+            self.assertEqual(buffers.used, len(body))
+            held.release()
+            self.assertEqual(buffers.used, 0)
+
+    def test_fixed_length_message_post_obeys_upstream_cap(self):
+        buffers = relay._BodyBuffers()
+        body = b'{"model":"m","messages":[]}'
+        with (mock.patch.object(relay, '_body_buffers', buffers),
+              mock.patch.dict(relay.CONF, {'body_buffer_bytes': 4096}),
+              registry_upstream('https://workspace'),
+              mock.patch.object(relay, 'body_limit', return_value=len(body) - 1),
+              mock.patch.object(relay, 'open_upstream') as opening):
+            handler = self.handler(body)
+            handler.path = '/v1/messages'
+            handler.do_POST()
+            self.assertEqual(handler._send.call_args.args[0], 413)
+            self.assertEqual(handler.rfile.read.call_count, 0)
+            opening.assert_not_called()
+            self.assertEqual(buffers.used, 0)
+
+    def test_fixed_length_message_post_reserves_until_read_then_releases(self):
+        buffers = relay._BodyBuffers()
+        body = b'{"model":"m","messages":[]}'
+        seen = []
+
+        def reading(length):
+            seen.append(buffers.used)
+            return body
+
+        with (mock.patch.object(relay, '_body_buffers', buffers),
+              mock.patch.dict(relay.CONF, {'body_buffer_bytes': 4096}),
+              registry_upstream('https://workspace'),
+              mock.patch.object(relay, 'body_limit', return_value=4096),
+              mock.patch.object(relay, 'open_upstream', return_value=response(200)),
+              mock.patch.object(relay.Handler, '_handle_response', return_value=None)):
+            handler = self.handler(body)
+            handler.path = '/v1/messages'
+            handler.rfile.read.side_effect = reading
+            handler.do_POST()
+        self.assertEqual(seen, [len(body)])
+        self.assertEqual(buffers.used, 0)
 
     def test_incomplete_read_timeout_and_upstream_failure_release_reservation(self):
         buffers = relay._BodyBuffers()

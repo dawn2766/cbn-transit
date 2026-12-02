@@ -77,10 +77,6 @@ _QUOTA_TEXT = re.compile(
 _CODE_RE = re.compile(rb'"(?:errcode|code)"\s*:\s*"?([A-Za-z0-9_.-]{1,24})"?')
 
 
-class PoolError(ValueError):
-    """The pool configuration or its state file is unusable."""
-
-
 def _errcodes():
     raw = os.environ.get('CNB_QUOTA_ERRCODES', '')
     values = set(_DEFAULT_ERRCODES)
@@ -112,20 +108,6 @@ def quota_exhausted(status, payload):
             if match.group(1).decode('ascii', 'replace') in codes:
                 return True
     return bool(_QUOTA_TEXT.search(payload.decode('utf-8', 'replace')))
-
-
-def chain_of(doc):
-    """The configured chain as a list of account ids (empty when unconfigured)."""
-    pool = (doc or {}).get('pool') or {}
-    chain = pool.get('chain')
-    return list(chain) if isinstance(chain, list) else []
-
-
-def pool_digest(doc):
-    """The system-key digest, or '' when no pool is configured."""
-    pool = (doc or {}).get('pool') or {}
-    digest = pool.get('key_sha256')
-    return digest if isinstance(digest, str) else ''
 
 
 def rotation(chain, start):

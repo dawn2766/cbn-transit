@@ -6,7 +6,11 @@ relay process — that is the only place the client key can select an account.
 
 The .cnb.yml assertions stay in cnb2dsh (they describe the workspace repo).
 """
+import os
 import re
+import shutil
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -71,7 +75,7 @@ class DeploymentConfigTests(unittest.TestCase):
         self.assertNotIn('proxy_ssl_server_name', self.config)
 
     def test_no_nginx_upstream_map_remains(self):
-        # Registration now writes /etc/cnb-ai/accounts.json; a leftover map file
+        # Registration now writes /etc/cnb-ai/config/accounts.json; a leftover map file
         # would silently point every account at one workspace.
         self.assertFalse((CONFD / 'cnb-ai-upstream.conf').exists())
         self.assertIn('http://127.0.0.1:9003/register', self.config)
@@ -134,6 +138,87 @@ class DeploymentConfigTests(unittest.TestCase):
         self.assertIn('ssl_certificate     /etc/letsencrypt/live/ai.example.com/fullchain.pem;',
                       self.server)
         self.assertIn('/.well-known/acme-challenge/', self.config)
+
+
+class InstallerInputTests(unittest.TestCase):
+    """Invalid CLI coordinates are refused before installation has side effects."""
+
+    @classmethod
+    def setUpClass(cls):
+        override = os.environ.get('DEPLOY_TEST_BASH')
+        if override:
+            cls.bash = override
+            return
+        if sys.platform == 'win32':
+            roots = []
+            git = shutil.which('git')
+            if git:
+                roots.append(Path(git).resolve().parent.parent)
+            for variable in ('ProgramFiles', 'ProgramW6432', 'ProgramFiles(x86)', 'LOCALAPPDATA'):
+                value = os.environ.get(variable)
+                if value:
+                    roots.append(Path(value) / ('Programs/Git' if variable == 'LOCALAPPDATA' else 'Git'))
+            candidates = [root / relative for root in roots
+                          for relative in ('bin/bash.exe', 'usr/bin/bash.exe')]
+            cls.bash = next((str(candidate) for candidate in candidates if candidate.is_file()), None)
+            if cls.bash is None:
+                candidate = shutil.which('bash')
+                if candidate and Path(candidate).parent.name.lower() not in ('system32', 'sysnative'):
+                    cls.bash = candidate
+        else:
+            cls.bash = shutil.which('bash')
+        if cls.bash is None:
+            raise unittest.SkipTest('bash is required to exercise installer argument validation')
+
+    def run_installer(self, *args):
+        return subprocess.run(
+            [self.bash, str(REPO / 'install.sh'), *args],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=dict(os.environ), timeout=10, check=False,
+        )
+
+    def test_invalid_domains_are_rejected(self):
+        for domain in ('../evil', 'ai.example.com/path', 'ai example.com',
+                       'ai..example.com', 'ai.example.com.', '-ai.example.com',
+                       'ai.example.com;', '-bad.example', 'bad-.example',
+                       'a' * 64 + '.example', 'a' * 250 + '.com'):
+            with self.subTest(domain=domain):
+                result = self.run_installer('--domain', domain)
+                stderr = result.stderr.decode('utf-8', 'replace')
+                self.assertEqual(result.returncode, 2, stderr)
+                self.assertIn('--domain must be a DNS hostname', stderr)
+                self.assertNotIn(b'1/8 checking prerequisites', result.stdout)
+
+    def test_invalid_ports_are_rejected(self):
+        for port in ('0', '65536', '-1', '9001x', '', '999999999999999999999'):
+            with self.subTest(port=port):
+                result = self.run_installer('--domain', 'ai.example.com', '--port', port)
+                stderr = result.stderr.decode('utf-8', 'replace')
+                self.assertEqual(result.returncode, 2, stderr)
+                self.assertIn('--port must be an integer in 1..65535', stderr)
+                self.assertNotIn(b'1/8 checking prerequisites', result.stdout)
+
+    def test_valid_coordinates_pass_validation(self):
+        # Exercise only the validation prefix, with the root check shadowed. This
+        # is independent of the host user and cannot reach installation effects.
+        for domain, port in (('ai.example.com', '9001'),
+                             ('127.0.0.1', '1'),
+                             ('a-b.example', '65535')):
+            with self.subTest(domain=domain, port=port):
+                script = (REPO / 'install.sh').read_text(encoding='utf-8')
+                script = script[:script.index('say "1/8 checking prerequisites"')]
+                script = '\nid() { echo 0; }\n' + script
+                result = subprocess.run(
+                    [self.bash, '-c', script + '\necho VALIDATION_OK\n',
+                     'install-probe', '--domain', domain, '--port', port, '--yes'],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=10, check=False,
+                )
+                stderr = result.stderr.decode('utf-8', 'replace')
+                self.assertEqual(result.returncode, 0, stderr)
+                self.assertIn(b'VALIDATION_OK', result.stdout)
+                self.assertNotIn('--domain must be', stderr)
+                self.assertNotIn('--port must be', stderr)
 
 
 class BootstrapScriptTests(unittest.TestCase):

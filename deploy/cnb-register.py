@@ -4,19 +4,24 @@
 Each account owns one registration token. A POST /register with X-Reg-Token is
 attributed to the account whose token matches; the reported workspace is
 health-checked directly, and only then written into the account registry
-(``/etc/cnb-ai/accounts.json``). The relay watches that file, so switching an
+(``/etc/cnb-ai/config/accounts.json``). The relay watches that file, so switching an
 account's upstream needs no nginx reload and no relay restart.
 
 The service is passive: deploy/start.sh and the watchdog POST /register. It
-listens on loopback and nginx exposes /ops/register. See docs/DEPLOYMENT.md.
+listens on loopback and nginx exposes /ops/register. Handlers are threaded so a
+slow client or health probe cannot block other accounts; registry writes are
+serialized and merged under a cross-process flock. See docs/DEPLOYMENT.md.
 """
 import json
 import os
 import re
 import socket
 import sys
+import threading
+import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.client import HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cnb_accounts
 
@@ -31,6 +36,11 @@ CONF = {
 }
 # <business_id>-<port>.cnb.run; the workspace may report {{port}} unrendered.
 URI_RE = re.compile(r'^https://([a-z0-9]+)-(?:\{\{port\}\}|([0-9]{1,5}))\.cnb\.run$')
+
+# Only one in-flight registration may read-modify-write the registry. Candidate
+# health probes stay outside this gate (and outside the cross-process flock), so
+# a slow workspace cannot block registration for every other account.
+_registry_write_gate = threading.Lock()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -73,7 +83,7 @@ def candidate_healthy(host):
                 return False
             doc = json.loads(body)
             return isinstance(doc, dict) and doc.get('status') == 'ok'
-    except (OSError, ValueError):
+    except (OSError, ValueError, urllib.error.URLError, HTTPException):
         return False
 
 
@@ -95,14 +105,38 @@ def register(token, business_id, port):
     if not candidate_healthy(upstream):
         return 503, {'ok': False, 'error': 'candidate health check failed',
                      'account': account_id, 'upstream': upstream}
-    entry = doc['accounts'][account_id]
-    if entry['upstream'] == upstream and entry['port'] == port:
-        return 200, {'ok': True, 'switched': False, 'account': account_id,
-                     'upstream': upstream}
-    cnb_accounts.dump(CONF['accounts'],
-                      cnb_accounts.add_account(doc, account_id,
-                                               dict(entry, upstream=upstream, port=port)))
-    return 200, {'ok': True, 'switched': True, 'account': account_id, 'upstream': upstream}
+
+    try:
+        with _registry_write_gate:
+            def mutate(current):
+                # Re-resolve while locked: token/account ownership may have changed
+                # during the health probe, and the latest pool/accounts must survive.
+                owner = cnb_accounts.account_for_token(current, token)
+                if owner is None:
+                    return None
+                entry = current['accounts'][owner]
+                if entry['upstream'] == upstream and entry['port'] == port:
+                    return None
+                return cnb_accounts.add_account(
+                    current, owner, dict(entry, upstream=upstream, port=port))
+
+            changed = cnb_accounts.update_registry(CONF['accounts'], mutate)
+    except (OSError, cnb_accounts.RegistryError) as exc:
+        # Lock/permission/validation failures are deployment faults, not bad
+        # client input. Keep the previous registry intact and let the caller retry.
+        print('register: registry write failed: %s' % exc, file=sys.stderr)
+        return 503, {'ok': False, 'error': 'account registry write failed'}
+    # Re-read for a consistent response, but never write the earlier snapshot.
+    current = read_registry()
+    if current is None:
+        return 503, {'ok': False, 'error': 'account registry is unusable'}
+    account_id = cnb_accounts.account_for_token(current, token)
+    if account_id is None:
+        return 403, {'ok': False, 'error': 'bad token'}
+    entry = current['accounts'][account_id]
+    switched = changed is not None and entry['upstream'] == upstream and entry['port'] == port
+    return 200, {'ok': True, 'switched': switched, 'account': account_id,
+                 'upstream': entry['upstream']}
 
 
 def seed_primary():
@@ -121,15 +155,11 @@ def seed_primary():
         return
     if not token:
         return
-    doc = read_registry()
-    # This function writes back whatever it reads. An unreadable registry must
-    # stop the seeding entirely: writing the one adopted account over a file that
-    # merely failed to parse would erase the other accounts irrecoverably.
-    if doc is None:
+    # Fail closed before taking the write gate or reading the seed key. A
+    # malformed registry must never be treated as an empty document.
+    if read_registry() is None:
         print('register: registry is present but unusable; not seeding primary',
               file=sys.stderr)
-        return
-    if any(entry['reg_token'] == token for entry in doc['accounts'].values()):
         return
     try:
         with open(CONF['seed_key_file'], encoding='utf-8') as f:
@@ -138,10 +168,18 @@ def seed_primary():
         print('register: %s missing; cannot adopt the existing client key'
               % CONF['seed_key_file'], file=sys.stderr)
         return
-    entry = cnb_accounts.account_doc('primary', key=key, reg_token=token,
-                                     port=CONF['default_port'])
-    cnb_accounts.dump(CONF['accounts'], cnb_accounts.add_account(doc, 'primary', entry))
-    print('register: adopted primary account from %s' % CONF['env_file'], file=sys.stderr)
+
+    with _registry_write_gate:
+        def mutate(doc):
+            if any(entry['reg_token'] == token for entry in doc['accounts'].values()):
+                return None
+            entry = cnb_accounts.account_doc('primary', key=key, reg_token=token,
+                                             port=CONF['default_port'])
+            return cnb_accounts.add_account(doc, 'primary', entry)
+
+        adopted = cnb_accounts.update_registry(CONF['accounts'], mutate)
+    if adopted is not None:
+        print('register: adopted primary account from %s' % CONF['env_file'], file=sys.stderr)
 
 
 class H(BaseHTTPRequestHandler):
@@ -167,6 +205,8 @@ class H(BaseHTTPRequestHandler):
         return self.headers.get('X-Reg-Token', '').encode('utf-8', 'replace')
 
     def do_GET(self):
+        if self.path.split('?', 1)[0] not in ('/healthz', '/'):
+            return self.reply(404, {'ok': False, 'error': 'not found'})
         doc = read_registry()
         if doc is None:
             return self.reply(503, {'ok': False, 'error': 'account registry is unusable'})
@@ -201,6 +241,7 @@ class H(BaseHTTPRequestHandler):
         port = int(match.group(2)) if match.group(2) else CONF['default_port']
         if not 1 <= port <= 65535:
             return self.reply(400, {'ok': False, 'error': 'uri port out of range'})
+        self.close_connection = True
         outcome = register(self.token(), match.group(1), port)
         if outcome is None:
             print('register: unknown token', flush=True)
@@ -215,4 +256,4 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     seed_primary()
-    HTTPServer(('127.0.0.1', CONF['listen_port']), H).serve_forever()
+    ThreadingHTTPServer(('127.0.0.1', CONF['listen_port']), H).serve_forever()

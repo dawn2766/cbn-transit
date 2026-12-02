@@ -30,9 +30,15 @@ ASSUME_YES=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --domain) DOMAIN="${2:?}"; shift 2 ;;
-    --email)  EMAIL="${2:?}"; shift 2 ;;
-    --port)   PORT="${2:?}"; shift 2 ;;
+    --domain)
+      if [ $# -lt 2 ]; then echo "--domain requires a value" >&2; exit 2; fi
+      DOMAIN="$2"; shift 2 ;;
+    --email)
+      if [ $# -lt 2 ]; then echo "--email requires a value" >&2; exit 2; fi
+      EMAIL="$2"; shift 2 ;;
+    --port)
+      if [ $# -lt 2 ]; then echo "--port requires a value" >&2; exit 2; fi
+      PORT="$2"; shift 2 ;;
     --skip-tls) SKIP_TLS=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     -h|--help) sed -n '2,/^# ---/p' "$0" | sed '$d'; exit 0 ;;
@@ -46,13 +52,25 @@ if [ ! -t 0 ]; then
   ASSUME_YES=1
 fi
 
-if [ "$(id -u)" -ne 0 ]; then
-  echo "must run as root (it installs systemd units and rewrites nginx config)" >&2
-  exit 1
-fi
 if [ -z "$DOMAIN" ]; then
   echo "--domain is required, e.g. --domain ai.example.com" >&2
   exit 2
+fi
+# The domain is interpolated into nginx, filesystem and certificate paths. Reject
+# path separators, whitespace and nginx/sed metacharacters before any file write.
+if [ "${#DOMAIN}" -gt 253 ] || [[ ! "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]; then
+  echo "--domain must be a DNS hostname (letters, digits, dots and inner hyphens)" >&2
+  exit 2
+fi
+# This port is rendered into the put-account summary and the workspace URI shown
+# to the operator. Validate it once so an invalid value cannot reach either place.
+if [[ ! "$PORT" =~ ^[0-9]+$ ]] || [ "${#PORT}" -gt 5 ] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  echo "--port must be an integer in 1..65535" >&2
+  exit 2
+fi
+if [ "$(id -u)" -ne 0 ]; then
+  echo "must run as root (it installs systemd units and rewrites nginx config)" >&2
+  exit 1
 fi
 
 say() { printf '\n== %s\n' "$*"; }

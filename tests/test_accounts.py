@@ -14,8 +14,11 @@ No network, no credentials: bodies are synthetic and the transport is patched.
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -25,6 +28,12 @@ DEPLOY = ROOT / 'deploy'
 sys.path.insert(0, str(DEPLOY))
 
 import cnb_accounts  # noqa: E402  (path insert above)
+
+# The production updater uses POSIX flock. On Windows the offline suite opts in
+# explicitly to the same write/merge path without the unavailable syscall; the
+# lock protocol itself is asserted with a fake fcntl below.
+if os.name == 'nt':
+    os.environ['CNB_TEST_ALLOW_UNLOCKED_REGISTRY'] = '1'
 
 RELAY_SPEC = importlib.util.spec_from_file_location('relay_accounts_under_test',
                                                    DEPLOY / 'imgsanitize.py')
@@ -162,6 +171,98 @@ class AccountRegistryTests(unittest.TestCase):
         with self.assertRaises(cnb_accounts.RegistryError):
             cnb_accounts.load(self.path)
 
+    def test_update_registry_calls_ex_and_un_under_the_lock(self):
+        calls = []
+        fake = mock.Mock(LOCK_EX=2, LOCK_UN=8)
+        fake.flock.side_effect = lambda fd, operation: calls.append((operation, fd))
+        with mock.patch.object(cnb_accounts, 'fcntl', fake), \
+                mock.patch.object(cnb_accounts, '_allow_unlocked_test_registry',
+                                  side_effect=AssertionError('POSIX test bypass attempted')):
+            result = cnb_accounts.update_registry(
+                self.path, lambda current: cnb_accounts.add_account(
+                    current, 'alpha', cnb_accounts.account_doc('alpha', key=KEY_A)))
+        self.assertEqual(result['accounts']['alpha']['key_sha256'],
+                         cnb_accounts.key_digest(KEY_A))
+        self.assertEqual([operation for operation, _ in calls],
+                         [fake.LOCK_EX, fake.LOCK_UN])
+        self.assertEqual(calls[0][1], calls[1][1])
+
+    def test_windows_test_opt_in_cannot_bypass_posix_locking(self):
+        with mock.patch.object(cnb_accounts, 'fcntl', None), \
+                mock.patch.object(cnb_accounts.os, 'name', 'posix'), \
+                mock.patch.dict(os.environ, {'CNB_TEST_ALLOW_UNLOCKED_REGISTRY': '1'}):
+            with self.assertRaises(cnb_accounts.RegistryError):
+                cnb_accounts.update_registry(self.path, lambda doc: doc)
+
+    @unittest.skipUnless(cnb_accounts.fcntl is not None,
+                         'cross-process flock requires POSIX')
+    def test_two_processes_merge_instead_of_losing_an_update(self):
+        # Each child pauses after loading the registry. Without flock both would
+        # mutate the same empty snapshot and the last writer would erase the
+        # other account. With flock only the first child can reach that pause
+        # until it commits; the second then loads the updated document.
+        script = r'''
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import cnb_accounts
+path, gate, loaded, account_id = sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]
+gate.write_text('ready')
+def wait_for(path):
+    deadline = time.monotonic() + 5
+    while not path.exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError('release timeout')
+        time.sleep(0.01)
+wait_for(Path(str(gate) + '.go'))
+original_load = cnb_accounts.load
+def paused_load(path):
+    document = original_load(path)
+    loaded.write_text('loaded')
+    wait_for(Path(str(loaded) + '.go'))
+    return document
+cnb_accounts.load = paused_load
+# update_registry must take the lock itself. Taking it around this call would
+# deadlock against a second flock on a separate descriptor, even in one process.
+cnb_accounts.update_registry(path, lambda doc: cnb_accounts.add_account(
+    doc, account_id, cnb_accounts.account_doc(account_id, key='key-' + account_id)))
+'''
+        gates = [Path(self.tmp.name) / ('gate.' + account_id)
+                 for account_id in ('alpha', 'beta')]
+        loaded = [Path(self.tmp.name) / ('loaded.' + account_id)
+                  for account_id in ('alpha', 'beta')]
+        children = []
+        try:
+            for gate, read, account_id in zip(gates, loaded, ('alpha', 'beta')):
+                children.append(subprocess.Popen(
+                    [sys.executable, '-B', '-c', script, str(DEPLOY), self.path,
+                     str(gate), str(read), account_id],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            deadline = time.monotonic() + 5
+            while not all(path.exists() and path.read_text() == 'ready' for path in gates):
+                if time.monotonic() > deadline:
+                    self.fail('children did not reach the registry lock')
+                time.sleep(0.01)
+            for gate in gates:
+                Path(str(gate) + '.go').write_text('go', encoding='utf-8')
+            # Give an unlocked implementation time to pause both children after
+            # their reads. The locked implementation has at most one here.
+            deadline = time.monotonic() + 0.25
+            while not all(path.exists() for path in loaded) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            for read in loaded:
+                Path(str(read) + '.go').write_text('go', encoding='utf-8')
+            for child in children:
+                out, err = child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 0, (out + err).decode('utf-8', 'replace'))
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate()
+        stored = cnb_accounts.load(self.path)['accounts']
+        self.assertEqual(sorted(stored), ['alpha', 'beta'])
+
     def test_put_account_preserves_fields_not_being_changed(self):
         key_file = Path(self.tmp.name) / 'key'
         key_file.write_text(KEY_A, encoding='utf-8')
@@ -295,6 +396,30 @@ class RelayRoutingTests(RegistryFileMixin):
             handler.do_POST()
         self.assertEqual(handler._send.call_args.args[0], 401)
         opening.assert_not_called()
+
+    def test_route_keeps_one_snapshot_during_hot_replacement(self):
+        self.write(doc())
+        old_doc = cnb_accounts.load(str(self.path))
+        replaced = threading.Event()
+        original_load = cnb_accounts.load
+
+        def replacing_load(path):
+            document = original_load(path)
+            # A second writer commits after the first loader has read its file,
+            # before the old resolve_route implementation re-entered its lock.
+            self.path.write_text(json.dumps({'version': 1, 'accounts': {}}),
+                                 encoding='utf-8')
+            replaced.set()
+            return document
+
+        with mock.patch.object(cnb_accounts, 'load', side_effect=replacing_load):
+            routed = relay.resolve_route(KEY_A)
+        self.assertTrue(replaced.is_set())
+        self.assertIs(routed[0], 'account')
+        self.assertEqual(routed[1], 'alpha')
+        self.assertEqual(routed[2], old_doc['accounts']['alpha'])
+        # A fresh decision sees the replacement and fails closed.
+        self.assertIsNone(relay.resolve_route(KEY_A))
 
     def test_broken_registry_fails_closed(self):
         # A corrupt file must never fall back to "some other account": with no

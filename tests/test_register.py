@@ -3,13 +3,16 @@
 No env credentials and no real nginx are used: the health probe and the CNB API
 are replaced by fakes, and the registry lives in a temporary directory.
 """
+import http.client
 import importlib.util
 import io
 import json
+import os
 import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -24,6 +27,9 @@ reg = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(reg)
 
 import cnb_accounts  # noqa: E402  (path insert above)
+
+if os.name == 'nt':
+    os.environ['CNB_TEST_ALLOW_UNLOCKED_REGISTRY'] = '1'
 
 KEY_ONE = 'sk-primary-client-key'
 KEY_TWO = 'sk-second-client-key'
@@ -76,6 +82,16 @@ class RegisterTests(RegistryMixin):
         self.assertIsNone(reg.register('c' * 48, 'one', 9001))
         self.assertEqual(self.path.read_text(encoding='utf-8'), before)
 
+    def test_registry_write_failure_is_retryable_and_keeps_the_previous_document(self):
+        self.healthy(True)
+        before = self.path.read_text(encoding='utf-8')
+        with patch.object(cnb_accounts, 'update_registry',
+                          side_effect=cnb_accounts.RegistryError('synthetic lock failure')):
+            status, result = reg.register(TOKEN_ONE, 'one', 9001)
+        self.assertEqual(status, 503)
+        self.assertEqual(result, {'ok': False, 'error': 'account registry write failed'})
+        self.assertEqual(self.path.read_text(encoding='utf-8'), before)
+
     def test_unhealthy_candidate_never_replaces_a_working_upstream(self):
         self.path.write_text(json.dumps(registry_doc(upstream_one='old-9001.cnb.run')),
                              encoding='utf-8')
@@ -118,6 +134,11 @@ class CandidateHealthTests(unittest.TestCase):
         self.assertFalse(self.check(200, b'HTML status ok'))
         self.assertFalse(self.check(200, b'[]'))
         self.assertFalse(self.check(200, b'{"status":"down"}'))
+
+    def test_malformed_http_response_is_a_failed_candidate(self):
+        with patch.object(reg._health_opener, 'open',
+                          side_effect=http.client.HTTPException('malformed status line')):
+            self.assertFalse(reg.candidate_healthy('synthetic-9001.cnb.run'))
 
 
 class SeedPrimaryTests(RegistryMixin):
@@ -162,6 +183,27 @@ class SeedPrimaryTests(RegistryMixin):
         self.assertEqual(sorted(stored), ['primary'])
         self.assertEqual(stored['primary']['reg_token'], 'c' * 48)
 
+    def test_registration_merges_a_pool_change_committed_during_health_probe(self):
+        initial = cnb_accounts.load(str(self.path))
+
+        def concurrent_admin(host):
+            # Runs inside the health-probe window, after register() read its
+            # pre-probe snapshot but before its registry write.
+            def change_pool(doc):
+                pool = cnb_accounts.pool_doc(key='system-key', chain=['second', 'primary'])
+                return dict(doc, pool=pool)
+
+            cnb_accounts.update_registry(str(self.path), change_pool)
+
+        with patch.object(reg, 'candidate_healthy', side_effect=lambda host: concurrent_admin(host) or True):
+            status, result = reg.register(TOKEN_ONE, 'newone', 9001)
+        self.assertEqual(status, 200, result)
+        final = cnb_accounts.load(str(self.path))
+        self.assertEqual(final['accounts']['primary']['upstream'], 'newone-9001.cnb.run')
+        self.assertEqual(cnb_accounts.chain_of(final), ['second', 'primary'])
+        # The unrelated account from the pre-probe snapshot survives as well.
+        self.assertEqual(final['accounts']['second'], initial['accounts']['second'])
+
     def test_register_reports_unusable_registry_instead_of_writing(self):
         broken = '{ not valid json'
         self.path.write_text(broken, encoding='utf-8')
@@ -189,6 +231,56 @@ class AuthorizationTests(RegistryMixin):
         # Compare bytes: hmac.compare_digest raises TypeError on a non-ASCII str,
         # so a crafted header must be digested rather than passed as text.
         self.assertIsNone(self.account_for('中文'.encode('utf-8')))
+
+
+class RegisterHTTPTests(RegistryMixin):
+    def setUp(self):
+        super().setUp()
+        self.server = reg.ThreadingHTTPServer(('127.0.0.1', 0), reg.H)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def request(self, method, path, token=TOKEN_ONE, body=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)
+        headers = {'X-Reg-Token': token}
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        result = response.status, response.read()
+        conn.close()
+        return result
+
+    def test_arbitrary_get_path_is_404_without_reading_registry(self):
+        with patch.object(reg, 'read_registry', side_effect=AssertionError('must not read')):
+            status, payload = self.request('GET', '/anything')
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(payload)['error'], 'not found')
+
+    def test_healthz_and_root_keep_the_authenticated_status_shape(self):
+        for path in ('/healthz', '/'):
+            with self.subTest(path=path):
+                status, payload = self.request('GET', path)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(payload)['account'], 'primary')
+
+    def test_slow_get_does_not_block_another_registration_request(self):
+        # Hold one accepted client before it sends its request line, then prove
+        # another complete GET is served concurrently. A single-threaded
+        # HTTPServer stays in that first client's header read and fails here.
+        import socket
+        stalled = socket.create_connection(self.server.server_address, timeout=2)
+        self.addCleanup(stalled.close)
+        time.sleep(0.05)
+        status, payload = self.request('GET', '/healthz')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)['account'], 'primary')
 
 
 class RequestTimeoutTests(RegistryMixin):

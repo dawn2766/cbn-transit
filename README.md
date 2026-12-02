@@ -55,7 +55,7 @@
 ```
 
 1. **只有「AI credits 用尽」才切号。** 判据是 `402`、可配置 errcode（`CNB_QUOTA_ERRCODES`），或「credits/额度/积分 + exhausted/不足/用尽」这种把名词与耗尽语气配在一起的文案。`11128`、`11133`、`413`、限流、5xx、传输失败**都不切号**——它们不是额度问题，上游怎么答就原样返回什么。
-2. **带系统级 Key 的请求发给指针指向的账号；切了就一直在那个账号。** 当前账号记在 `pool-state.json`（运行时状态，与注册表分开，避免每次切换都改配置文件），之后的请求都从它开始；指针随切号一起移动。账号级 Key 不受影响：同一地址、同一把 Key，仍只选中它自己的账号。
+2. **带系统级 Key 的请求发给指针指向的账号；切了就一直在那个账号。** 当前账号记在 `pool-state.json`（运行时状态，与注册表分开，避免每次切换都改配置文件），之后的请求都从它开始；指针随切号一起移动。状态文件写入失败时，中继只记日志并在当前进程内保留新指针，进程重启后会回到链头；正常部署应保证状态目录对服务用户可写。账号级 Key 不受影响：同一地址、同一把 Key，仍只选中它自己的账号。
 3. **一轮遍历到底就返回错误。** 整个 `chain` 都见底，就把上游最后一个错误原样返回，**不会**绕回开头再试一遍；同时把指针复位到链头。
 4. **指针在月份边界失效。** CNB 免费额度是 **500 credits/月**，按自然月（北京时间 UTC+8）在月底清零且不结转（[平台定价页](https://docs.cnb.cool/zh/pricing.html)）。指针文件带月份戳 `epoch`，与当前月份不一致即视为未设置，请求直接从链头开始——每月 1 号不必先失败一次，就会先重试最高优先级的账号。
 
@@ -184,7 +184,11 @@ $C rotate-pool --id beta                                              # 或 --ne
 
 > 池中每个账号都要有 `/root/.cnb/key.<id>`（装机脚本与 `put-account` 用的是同一路径），中继在池调用时读它去调该账号的工作区。缺文件的账号会被跳过并记日志，不会拿系统级 Key 去顶。
 
-升级已有单账号部署**不必手工迁移**：`cnb-register.py` 启动时会把 `/root/.cnb/register.env` 的 `REG_TOKEN` 与 `/root/.cnb/client-key` 里的客户端 Key 折成 `primary` 账号，老客户端继续可用。看门狗建议开启：
+升级已有单账号部署**不必手工迁移**：`cnb-register.py` 启动时会把 `/root/.cnb/register.env` 的 `REG_TOKEN` 与 `/root/.cnb/client-key` 里的客户端 Key 折成 `primary` 账号，老客户端继续可用。
+
+**首次安装不是自动迁移**：`install.sh` 会为第一个账号生成 `/root/.cnb/register.env`，但此时注册表仍为空；只有存在 `/root/.cnb/client-key` 时，`seed_primary()` 才会写入 `primary`。如果先把生成值抄进 secrets 仓库、尚未执行 `put-account`，工作区注册会得到 403。请先按上面的命令创建账号，并把 `put-account` 打印的 `reg_token` 配置到工作区；该值是注册表实际使用的凭据，`register.env` 只用于旧版升级导入。
+
+看门狗建议开启：
 
 ```bash
 sudo cp deploy/env/cnb-ai-watchdog.env.example /etc/cnb-ai-watchdog.env

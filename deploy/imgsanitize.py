@@ -194,25 +194,35 @@ _registry_lock = threading.Lock()
 _registry = {'stamp': False, 'doc': None, 'by_key': {}, 'pool_digest': '', 'pool': ()}
 
 
-def registry():
-    """Current validated registry snapshot, or None when it cannot be used."""
+def registry_snapshot():
+    """One immutable routing snapshot: document, indexes and pool together.
+
+    The caller keeps this snapshot for its whole routing decision. Re-reading the
+    mutable module cache after releasing the lock could otherwise combine an old
+    document with a newer key index (or route to an account already removed).
+    """
     stamp = cnb_accounts.load_stamp(CONF['accounts'])
     with _registry_lock:
-        if stamp == _registry['stamp']:
-            return _registry['doc']
-        try:
-            doc = cnb_accounts.load(CONF['accounts'])
-        except cnb_accounts.RegistryError as exc:
-            note('accounts unusable: %s' % exc)
-            _registry.update(stamp=stamp, doc=None, by_key={}, pool_digest='', pool=())
-            return None
-        _registry.update(stamp=stamp, doc=doc, by_key=cnb_accounts.index_by_key(doc),
-                         pool_digest=cnb_accounts.pool_digest(doc),
-                         pool=tuple(cnb_accounts.chain_of(doc)))
-        note('accounts loaded: %d account(s): %s%s'
-             % (len(doc['accounts']), ','.join(sorted(doc['accounts'])),
-                ' pool=%s' % '>'.join(_registry['pool']) if _registry['pool'] else ''))
-        return doc
+        if stamp != _registry['stamp']:
+            try:
+                doc = cnb_accounts.load(CONF['accounts'])
+            except cnb_accounts.RegistryError as exc:
+                note('accounts unusable: %s' % exc)
+                _registry.update(stamp=stamp, doc=None, by_key={}, pool_digest='', pool=())
+            else:
+                _registry.update(stamp=stamp, doc=doc, by_key=cnb_accounts.index_by_key(doc),
+                                 pool_digest=cnb_accounts.pool_digest(doc),
+                                 pool=tuple(cnb_accounts.chain_of(doc)))
+                note('accounts loaded: %d account(s): %s%s'
+                     % (len(doc['accounts']), ','.join(sorted(doc['accounts'])),
+                        ' pool=%s' % '>'.join(_registry['pool']) if _registry['pool'] else ''))
+        # The document is treated as immutable; only the cache entry is replaced.
+        return dict(_registry)
+
+
+def registry():
+    """Current validated registry document, or None when it cannot be used."""
+    return registry_snapshot()['doc']
 
 
 def bearer_token(header):
@@ -234,16 +244,16 @@ def resolve_route(key):
     """
     if not key:
         return None
-    if registry() is None:
+    snapshot = registry_snapshot()
+    doc = snapshot['doc']
+    if doc is None:
         return None
     digest = cnb_accounts.key_digest(key)
-    with _registry_lock:
-        account_id = _registry['by_key'].get(digest)
-        if account_id:
-            return 'account', account_id, _registry['doc']['accounts'][account_id]
-        if _registry['pool_digest'] and digest == _registry['pool_digest']:
-            return 'pool', '', _PoolRoute(_registry['pool'],
-                                          _registry['doc']['accounts'])
+    account_id = snapshot['by_key'].get(digest)
+    if account_id:
+        return 'account', account_id, doc['accounts'][account_id]
+    if snapshot['pool_digest'] and digest == snapshot['pool_digest']:
+        return 'pool', '', _PoolRoute(snapshot['pool'], doc['accounts'])
     return None
 
 
@@ -369,7 +379,8 @@ def account_org(entry):
 
 def pool_view(doc=None):
     """The pool as the settings page sees it, or None when no pool exists."""
-    doc = registry() if doc is None else doc
+    snapshot = registry_snapshot()
+    doc = snapshot['doc'] if doc is None else doc
     if doc is None:
         return None
     chain = cnb_accounts.chain_of(doc)
@@ -424,19 +435,23 @@ def apply_pool_change(payload):
         active = active_account(chain)
 
     if chain != cnb_accounts.chain_of(doc):
-        # Re-read under the lock so a registration that landed since our snapshot
-        # is preserved, then replace only the pool block.
+        # Merge under the cross-process registry lock. Registration/CLI writers
+        # use the same lock, so a landing registration can no longer be lost.
         with _registry_write_lock:
-            current = registry()
-            if current is None:
-                return 503, {'ok': False, 'error': 'registry-unavailable'}
-            updated = cnb_accounts.set_pool(current, chain)
             try:
-                cnb_accounts.dump(CONF['accounts'], updated)
-            except (OSError, cnb_accounts.RegistryError) as exc:
+                def mutate(current):
+                    if any(item not in current['accounts'] for item in chain):
+                        raise ValueError('chain names an unknown account')
+                    if active not in chain:
+                        raise ValueError('active account is not in the chain')
+                    updated = cnb_accounts.set_pool(current, chain)
+                    note('pool chain updated: %s' % '>'.join(chain))
+                    return updated
+
+                cnb_accounts.update_registry(CONF['accounts'], mutate)
+            except (OSError, ValueError, cnb_accounts.RegistryError) as exc:
                 note('pool chain not written: %s' % exc)
                 return 503, {'ok': False, 'error': 'write-failed'}
-            note('pool chain updated: %s' % '>'.join(chain))
         # Force the next request to re-read the registry it just replaced.
         with _registry_lock:
             _registry.update(stamp=False)
@@ -1148,7 +1163,7 @@ class Handler(BaseHTTPRequestHandler):
         routed = self._require_route()
         if routed is None:
             return
-        account_id, targets = routed
+        targets = routed[1]
         headers = {key: self.headers[key] for key in
                    ('Authorization', 'Content-Type', 'Accept', 'User-Agent',
                     'x-api-key', 'anthropic-version', 'anthropic-beta')
@@ -1164,38 +1179,46 @@ class Handler(BaseHTTPRequestHandler):
             transfer = self.headers.get('Transfer-Encoding', '').lower()
             if transfer not in ('', 'chunked') or (transfer and self.headers.get('Content-Length') is not None):
                 return self._json_error(400, 'unsupported request framing')
-            if transfer:
+            try:
+                length = int(self.headers.get('Content-Length', '0') or 0)
+            except ValueError:
+                return self._json_error(400, 'invalid Content-Length')
+            if not transfer and (length < 0 or length > CONF['body_buffer_bytes']):
+                return self._json_error(413, 'request exceeds current server capacity; ' + _REDUCE,
+                                        CONF['body_buffer_bytes'])
+            reservation = None
+            try:
+                # Fixed-length and chunked bodies share the same upload budget.
+                # The workspace capability bounds this route too; completions
+                # apply the separate fixed gateway/image budget after admission.
+                limit = min(body_limit(targets[0][1]), CONF['body_buffer_bytes'])
+                if not transfer and length > limit:
+                    return self._json_error(413, 'request exceeds current server capacity; ' + _REDUCE,
+                                            limit)
                 try:
-                    reservation = _body_buffers.reserve(1)
-                except BodyBufferBusy:
-                    return self._busy()
-                try:
-                    body = self._read_chunked(CONF['body_buffer_bytes'], reservation)
+                    reservation = _body_buffers.reserve(length if not transfer else 1)
                 except BodyBufferLimit as exc:
                     return self._json_error(413, str(exc), exc.limit)
                 except BodyBufferBusy:
                     return self._busy()
-                except (OSError, socket.timeout):
-                    return self._json_error(408, 'request body read timed out')
-                except ValueError as exc:
-                    return self._json_error(400, str(exc))
-                finally:
-                    reservation.release()
-            else:
-                try:
-                    length = int(self.headers.get('Content-Length', '0') or 0)
-                except ValueError:
-                    return self._json_error(400, 'invalid Content-Length')
-                if length < 0 or length > CONF['body_buffer_bytes']:
-                    return self._json_error(413, 'request exceeds current server capacity; ' + _REDUCE,
-                                            CONF['body_buffer_bytes'])
-                if length:
-                    try:
-                        body = self.rfile.read(length)
-                    except (OSError, socket.timeout):
-                        return self._json_error(408, 'request body read timed out')
+                if transfer:
+                    body = self._read_chunked(limit, reservation)
+                elif length:
+                    body = self.rfile.read(length)
                     if len(body) != length:
                         return self._json_error(400, 'incomplete request body')
+            except BodyBufferLimit as exc:
+                return self._json_error(413, str(exc), exc.limit)
+            except BodyBufferBusy:
+                return self._busy()
+            except (OSError, socket.timeout):
+                return self._json_error(408, 'request body read timed out')
+            except ValueError as exc:
+                return self._json_error(400, str(exc))
+            finally:
+                # Release before streaming: a long reply holds no upload quota.
+                if reservation is not None:
+                    reservation.release()
         pooled = getattr(targets, 'pooled', False)
         for index, (account_id, base) in enumerate(targets):
             attempt_headers = self._credential_headers(headers, account_id, pooled)
@@ -1325,7 +1348,7 @@ class Handler(BaseHTTPRequestHandler):
         routed = self._require_route()
         if routed is None:
             return
-        account_id, targets = routed
+        targets = routed[1]
         base = targets[0][1]
         limit = min(body_limit(base), CONF['body_buffer_bytes'])
 

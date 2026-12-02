@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import subprocess
 import sys
 import tempfile
 import time
@@ -33,6 +34,9 @@ sys.path.insert(0, str(DEPLOY))
 
 import cnb_accounts  # noqa: E402  (path insert above)
 import cnb_pool  # noqa: E402
+
+if os.name == 'nt':
+    os.environ['CNB_TEST_ALLOW_UNLOCKED_REGISTRY'] = '1'
 
 RELAY_SPEC = importlib.util.spec_from_file_location('relay_pool_under_test',
                                                    DEPLOY / 'imgsanitize.py')
@@ -852,6 +856,30 @@ class PoolAdminApiTests(PoolStateMixin):
         self.assertEqual(handler._send.call_args.args[0], 400)
         reloaded = cnb_accounts.load(str(self.path))
         self.assertEqual(cnb_accounts.chain_of(reloaded), ['alpha', 'beta', 'gamma'])
+
+    def test_reordering_merges_a_registration_committed_during_the_edit(self):
+        self.write()
+        initial = cnb_accounts.load(str(self.path))
+        original_update = cnb_accounts.update_registry
+        injected = []
+
+        def competing_registration(path, mutate, *args, **kwargs):
+            if not injected:
+                injected.append(True)
+                original_update(path, lambda doc: cnb_accounts.add_account(
+                    doc, 'delta', cnb_accounts.account_doc(
+                        'delta', key='sk-delta-client-key', reg_token='d' * 32,
+                        upstream='deltawork-9001.cnb.run')))
+            return original_update(path, mutate, *args, **kwargs)
+
+        with mock.patch.object(cnb_accounts, 'update_registry',
+                               side_effect=competing_registration):
+            handler = self.call('POST', SYSTEM_KEY, {'chain': ['gamma', 'alpha', 'beta']})
+        self.assertEqual(handler._send.call_args.args[0], 200)
+        final = cnb_accounts.load(str(self.path))
+        self.assertEqual(cnb_accounts.chain_of(final), ['gamma', 'alpha', 'beta'])
+        self.assertIn('delta', final['accounts'])
+        self.assertEqual(final['accounts']['alpha'], initial['accounts']['alpha'])
 
     def test_an_unknown_account_is_refused_without_writing(self):
         self.write()

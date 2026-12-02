@@ -32,10 +32,10 @@ file); which chain member is currently in use is runtime state and lives in
 ``pool-state.json``, so a failover never rewrites the registry.
 
 Writers replace the file atomically, so readers never observe a partial document
-and the relay reloads by mtime without a lock. One writer at a time is still
-required (`put_account` is read-modify-write); the registration service is
-single-threaded, the relay serializes its own pool writes, and installation is
-offline.
+and the relay reloads by mtime without a lock. Read-modify-write operations use a
+sidecar ``.lock`` file and ``update_registry``, which re-reads the current document
+while holding a cross-process lock. The lock file must be separate from the
+registry inode because atomic replacement changes that inode on every write.
 """
 import argparse
 import hashlib
@@ -46,6 +46,17 @@ import os
 import re
 import sys
 import tempfile
+from contextlib import contextmanager
+
+try:
+    import fcntl
+except ImportError:  # Windows test hosts; production services run on Linux.
+    fcntl = None
+
+
+def _allow_unlocked_test_registry():
+    """Permit only an explicitly marked Windows test; Linux always flocks."""
+    return os.name == 'nt' and os.environ.get('CNB_TEST_ALLOW_UNLOCKED_REGISTRY') == '1'
 
 DEFAULT_PATH = '/etc/cnb-ai/config/accounts.json'
 VERSION = 1
@@ -252,9 +263,68 @@ def dump(path, doc):
             os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        try:
+            directory_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            # Some filesystems do not support directory fsync; the atomic
+            # replacement still prevents readers from observing a partial file.
+            pass
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+@contextmanager
+def _registry_lock(path):
+    """Serialize read-modify-write across processes on a stable sidecar inode."""
+    if fcntl is None and not _allow_unlocked_test_registry():
+        raise RegistryError('cross-process registry updates require POSIX flock')
+    lock_path = os.fspath(path) + '.lock'
+    directory = os.path.dirname(os.path.abspath(lock_path))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    try:
+        descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise RegistryError('cannot open registry lock %s: %s' % (lock_path, exc)) from exc
+    try:
+        os.chmod(lock_path, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise RegistryError('cannot lock %s: %s' % (lock_path, exc)) from exc
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def update_registry(path, mutate, missing_empty=True):
+    """Run ``mutate(current_doc)`` under a cross-process read-modify-write lock.
+
+    The callback returns the replacement document (or None to leave the file
+    unchanged). It must not perform network I/O or call registry writers
+    recursively. Validation and atomic replacement happen before the lock is
+    released, so another writer always merges into the latest committed state.
+    """
+    with _registry_lock(path):
+        if os.path.exists(path):
+            current = load(path)
+        elif missing_empty:
+            current = {'version': VERSION, 'accounts': {}}
+        else:
+            raise RegistryError('cannot read %s: file does not exist' % path)
+        updated = mutate(current)
+        if updated is not None:
+            dump(path, updated)
+        return updated
 
 
 def chain_of(doc):
@@ -367,26 +437,30 @@ def _read_secret(path, flag):
 
 
 def _put_account(args):
-    doc = load(args.path) if os.path.exists(args.path) else {'version': VERSION, 'accounts': {}}
-    current = doc['accounts'].get(args.id) or {}
     key = _read_secret(args.key_file, '--key-file') if args.key_file else None
-    upstream = current.get('upstream', '')
-    if args.clear_upstream:
-        upstream = ''
-    elif args.upstream is not None:
-        upstream = args.upstream
-    entry = account_doc(
-        args.id,
-        key=key,
-        key_sha256=current.get('key_sha256') if key is None else None,
-        reg_token=(args.reg_token if args.reg_token is not None
-                   else current.get('reg_token', '')),
-        upstream=upstream,
-        port=args.port if args.port is not None else current.get('port', 9001),
-        repo=args.repo if args.repo is not None else current.get('repo', ''),
-        cnb_token=(_read_secret(args.cnb_token_file, '--cnb-token-file')
-                   if args.cnb_token_file else current.get('cnb_token', '')))
-    dump(args.path, add_account(doc, args.id, entry))
+    cnb_token = (_read_secret(args.cnb_token_file, '--cnb-token-file')
+                 if args.cnb_token_file else None)
+
+    def mutate(doc):
+        current = doc['accounts'].get(args.id) or {}
+        upstream = current.get('upstream', '')
+        if args.clear_upstream:
+            upstream = ''
+        elif args.upstream is not None:
+            upstream = args.upstream
+        entry = account_doc(
+            args.id,
+            key=key,
+            key_sha256=current.get('key_sha256') if key is None else None,
+            reg_token=(args.reg_token if args.reg_token is not None
+                       else current.get('reg_token', '')),
+            upstream=upstream,
+            port=args.port if args.port is not None else current.get('port', 9001),
+            repo=args.repo if args.repo is not None else current.get('repo', ''),
+            cnb_token=(cnb_token if cnb_token is not None else current.get('cnb_token', '')))
+        return add_account(doc, args.id, entry)
+
+    entry = update_registry(args.path, mutate)['accounts'][args.id]
     print('stored account %r (upstream=%s key=%s cnb_token=%s)' % (
         args.id, entry['upstream'] or '-',
         'set' if entry['key_sha256'] else 'unset',
@@ -494,18 +568,19 @@ def _pool_mod():
 
 def _put_pool(args):
     """Set the system key and/or the ordered chain (one writer, atomic)."""
-    doc = load(args.path) if os.path.exists(args.path) else {'version': VERSION, 'accounts': {}}
-    if args.chain is not None:
-        chain = [part.strip() for part in args.chain.split(',') if part.strip()]
-    else:
-        chain = chain_of(doc)
     # An omitted --chain inherits the current one; an explicitly empty --chain
     # is how an operator removes the pool, so it must not read as "not given".
     if args.chain is None and args.key_file is None:
         raise RegistryError('nothing to do: pass --chain and/or --key-file')
+    chain_arg = ([part.strip() for part in args.chain.split(',') if part.strip()]
+                 if args.chain is not None else None)
     key = _read_secret(args.key_file, '--key-file') if args.key_file else None
-    updated = set_pool(doc, chain, key=key, keep_key=key is None)
-    dump(args.path, updated)
+
+    def mutate(doc):
+        chain = chain_arg if chain_arg is not None else chain_of(doc)
+        return set_pool(doc, chain, key=key, keep_key=key is None)
+
+    updated = update_registry(args.path, mutate)
     chain = chain_of(updated)
     if not chain:
         # Removing every member removes the pool; say so instead of leaving the
@@ -611,7 +686,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         args.func(args)
-    except RegistryError as exc:
+    except (RegistryError, OSError) as exc:
         print('error: %s' % exc, file=sys.stderr)
         return 2
     return 0

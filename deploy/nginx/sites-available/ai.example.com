@@ -6,7 +6,7 @@
 # Every authenticated API path is decided by the client's key inside the relay
 # (imgsanitize.py), which picks that key's account and forwards to that account's
 # workspace. nginx therefore has no upstream map to switch: registration writes
-# /etc/cnb-ai/accounts.json and the relay picks it up on the next request.
+# /etc/cnb-ai/config/accounts.json and the relay picks it up on the next request.
 #
 #   client -> nginx :443 -> cnb_imgsanitize (127.0.0.1:9004)
 #          -> https://<that account's workspace>/<path>
