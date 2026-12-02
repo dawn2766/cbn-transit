@@ -52,20 +52,25 @@ from image_budget import (GATEWAY_BODY_BYTES, WIRE_MARGIN_BYTES, RequestImageLim
                           dump as _dump, reduce_images, wire_size)
 
 
-def _positive_int_env(name, default):
+def _positive_int_env(name, default, maximum=None):
     value = os.environ.get(name)
     if value is None:
         return default
     if not re.fullmatch(r'[0-9]+', value) or int(value) <= 0:
         raise ValueError('%s must be a positive integer' % name)
-    return int(value)
+    parsed = int(value)
+    if maximum is not None and parsed > maximum:
+        raise ValueError('%s must not exceed %d' % (name, maximum))
+    return parsed
 
 
 CONF = {
     'accounts': os.environ.get('CNB_ACCOUNTS_FILE', cnb_accounts.DEFAULT_PATH),
     'pool_state': os.environ.get('CNB_POOL_STATE_FILE', cnb_pool.DEFAULT_STATE_PATH),
     'listen_host': '127.0.0.1',
-    'listen_port': 9004,
+    # A separate port lets a replacement relay start before nginx switches new
+    # requests to it; the default keeps existing single-instance deployments.
+    'listen_port': _positive_int_env('CNB_RELAY_LISTEN_PORT', 9004, 65535),
     'body_buffer_bytes': _positive_int_env('CNB_RELAY_BODY_BUFFER_BYTES', 512 * 1024 * 1024),
     'upstream_timeout': 3600,
     'request_timeout': 60,

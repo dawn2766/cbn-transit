@@ -197,6 +197,14 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
                     relay._positive_int_env('CNB_RELAY_BODY_BUFFER_BYTES', 256)
         with mock.patch.dict(os.environ, {'CNB_RELAY_BODY_BUFFER_BYTES': '123'}):
             self.assertEqual(relay._positive_int_env('CNB_RELAY_BODY_BUFFER_BYTES', 256), 123)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(relay._positive_int_env('CNB_RELAY_LISTEN_PORT', 9004), 9004)
+        for value in ('0', '-1', '1.5', '', 'true', '65536'):
+            with self.subTest(port=value), mock.patch.dict(os.environ, {'CNB_RELAY_LISTEN_PORT': value}):
+                with self.assertRaises(ValueError):
+                    relay._positive_int_env('CNB_RELAY_LISTEN_PORT', 9004, 65535)
+        with mock.patch.dict(os.environ, {'CNB_RELAY_LISTEN_PORT': '9005'}):
+            self.assertEqual(relay._positive_int_env('CNB_RELAY_LISTEN_PORT', 9004), 9005)
 
     @staticmethod
     def fingerprint_body():

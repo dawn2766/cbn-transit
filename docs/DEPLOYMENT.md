@@ -232,6 +232,7 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 | `CNB_POOL_HOME` | `/opt/cnb-imgre` | CLI | `cnb_pool.py` 所在目录（非标准安装布局才需要） |
 | `CNB_QUOTA_ERRCODES` | 空（内置 `402`） | `cnb_pool.py` | 追加「额度用尽」的 errcode，逗号分隔 |
 | `CNB_RELAY_BODY_BUFFER_BYTES` | `536870912` | imgsanitize.py | 中继共享原始请求体预算 |
+| `CNB_RELAY_LISTEN_PORT` | `9004` | imgsanitize.py | 中继监听端口；蓝绿更新时可让新旧实例并存，nginx 仍指向所选端口 |
 | `REGISTER_ENV_FILE` | `/root/.cnb/register.env` | cnb-register.py | 仅升级时导入 `primary` 用 |
 | `REGISTER_SEED_KEY_FILE` | `/root/.cnb/client-key` | cnb-register.py | 升级时 `primary` 的客户端 Key |
 | `REGISTER_PORT` | `9003` | cnb-register.py | 注册服务监听端口（nginx 里要同步） |
