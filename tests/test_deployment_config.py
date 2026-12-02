@@ -201,7 +201,7 @@ class InstallerInputTests(unittest.TestCase):
     def test_valid_coordinates_pass_validation(self):
         # Exercise only the validation prefix, with the root check shadowed. This
         # is independent of the host user and cannot reach installation effects.
-        for domain, port in (('ai.example.com', '9001'),
+        for domain, port in (('ai.example.com', '9002'),
                              ('127.0.0.1', '1'),
                              ('a-b.example', '65535')):
             with self.subTest(domain=domain, port=port):
@@ -243,6 +243,11 @@ class BootstrapScriptTests(unittest.TestCase):
         self.assertRegex(self.source, r'(?m)^CHAIN="[\w ]+"$')
         # The per-account upsert loop walks exactly that list.
         self.assertIn('for id in $CHAIN; do', self.source)
+
+    def test_replay_uses_the_active_workspace_generation_port(self):
+        self.assertIn('PORT="${PROXY_PORT:-9002}"', self.source)
+        self.assertIn('--port "$PORT"', self.source)
+        self.assertNotIn('--port 9001', self.source)
 
 
 class PoolModuleResolutionTests(unittest.TestCase):

@@ -87,7 +87,7 @@ sudo systemctl is-active nginx cnb-register cnb-imgsanitize
 
 ```bash
 # 直接问该账号的工作区，绕开中继，区分是 Key 问题还是链路问题
-curl -sS "https://<该账号当前 business_id>-9001.cnb.run/v1/models" -H "Authorization: Bearer $K"
+curl -sS "https://<该账号当前 business_id>-<注册表 port>.cnb.run/v1/models" -H "Authorization: Bearer $K"
 ```
 
 - 直连 `200`，经域名 `401` → Key 不在注册表（或注册表里是另一个账号的摘要）。
@@ -99,7 +99,7 @@ curl -sS "https://<该账号当前 business_id>-9001.cnb.run/v1/models" -H "Auth
   ```
 
 - 直连也 `401` → 工作区自己的 `PROXY_KEY` 与客户端 Key 不一致：改该账号私密仓库后重启工作区。
-- 直连 `302` → 该账号的工作区正在回收/已换代；等重注册（cron ≤5 分钟、看门狗 ≤1 分钟）。
+- 直连 `302` → 该账号的工作区正在回收/已换代；看门狗会在 ≤1 分钟内重新注册当前运行代际。cron 只保证工作区存在，不负责重注册。
 
 ## 单账号 502/503
 

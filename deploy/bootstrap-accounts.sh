@@ -26,6 +26,8 @@ CLI=/usr/local/bin/cnb_accounts.py
 # rewritten each run, and the cursor is left alone (a re-prioritisation must not
 # silently move live traffic).
 CHAIN="primary beta gamma"
+# Must match the cnb2dsh workspace PROXY_PORT; override for another generation.
+PORT="${PROXY_PORT:-9002}"
 # Optional: the system key every pool request carries.
 SYSTEM_KEY_FILE=/root/.cnb/pool.key
 
@@ -64,7 +66,7 @@ for id in $CHAIN; do
   repo=""
   [ -f "/root/.cnb/repo.$id" ] && repo="$(cat "/root/.cnb/repo.$id")"
   args=(--id "$id" --key-file "/root/.cnb/key.$id" \
-        --reg-token "$(cat "/root/.cnb/reg.$id")" --port 9001)
+        --reg-token "$(cat "/root/.cnb/reg.$id")" --port "$PORT")
   [ -n "$repo" ] && args+=(--repo "$repo")
   [ -f "/root/.cnb/cnb.$id" ] && args+=(--cnb-token-file "/root/.cnb/cnb.$id")
   python3 "$CLI" --path "$ACCOUNTS" put-account "${args[@]}"

@@ -8,7 +8,7 @@
 答案会改变方案，别假设：
 
 1. **有域名 + 一台能对公网开 443 的 VPS 吗？** 两者都没有就没有固定域名，
-   只能用会漂移的 `https://<bid>-9001.cnb.run` 并手工改 `baseURL`。
+   只能用会漂移的 `https://<bid>-9002.cnb.run` 并手工改 `baseURL`。
    VPS 的 443 必须对公网可达——工作区要回连 `POST /ops/register`。
 2. **要接几个 CNB 账号？** 多账号不是一个账号开几个 Key：**客户端 Key 属于具体账号**
    （它同时是那个账号工作区的 `PROXY_KEY`），账号数 = 工作区数 = 注册表条目数。
@@ -22,9 +22,10 @@
    ```
 
    不带凭据返回 `200` 就是公开，那么里面出现过的任何值都按已泄露处理。
-4. **工作区代理占哪个端口？** 默认 `9001`（`PROXY_PORT`）。它同时出现在
-   子域名（`-9001`）和 `CNB_VSCODE_PROXY_URI` 里。改端口要同步三处：
-   该账号 `put-account ... --port`、工作区 `PROXY_PORT`、看门狗的默认端口。
+4. **工作区代理占哪个端口？** 当前 `cnb2dsh` 工作区配置为 `9002`，代码默认仍为 `9001`。它同时出现在
+   子域名（`-9002`）和 `CNB_VSCODE_PROXY_URI` 里。改端口要同步两处：
+   该账号 `put-account ... --port` 与工作区 `PROXY_PORT`；看门狗按注册表的 `port` 探活。
+   蓝绿代际必须同时设置不同的 `PROXY_RUN_DIR`，不能共享代码、日志或模型状态。
    一个域名下**不同账号可以用不同端口**，注册表按账号记。
 5. **默认分支叫什么？** `.cnb.yml` 的 keepalive cron 写在 `main:` 键下；
    分支不叫 `main` 就改名键或改分支，否则 cron **静默不触发**。
@@ -103,7 +104,7 @@ nginx -t && systemctl reload nginx
 
 ## 5. 把工作区接到中转端
 
-`.cnb.yml` 两个阶段都要 `imports:`，`env:` 里只放非密钥值
+`.cnb.yml` 只有 `vscode` 阶段 `imports:` 私密文件，`env:` 里只放非密钥值
 （`REGISTER_URL` 也可以来自私密文件，它不是密钥）：
 
 ```yaml
@@ -115,6 +116,8 @@ $:
         - https://cnb.cool/<org>/cnb2dsh-secrets/-/blob/main/proxy.yml
       env:
         REGISTER_URL: https://<域名>/ops/register
+        PROXY_PORT: "9002"
+        PROXY_RUN_DIR: /workspace/proxy-9002
       services:
         - name: vscode
           options:
@@ -128,11 +131,12 @@ $:
 main:
   "crontab: */5 * * * *":
     - name: keepalive
-      # …同一份 imports:；非破坏性：无运行工作区才 start，有则重注册，绝不 stop
+      # cron 不导入注册密钥；无运行工作区才 start，绝不重注册或 stop。
 ```
 
-`deploy/start.sh` 注册失败**非致命**，cron 是兜底。不要改成 `exit 1`：
-中转端抖一下就会让每次工作区启动变红。
+`deploy/start.sh` 注册失败**非致命**，服务器看门狗是恢复路径。不要改成 `exit 1`：
+中转端抖一下就会让每次工作区启动变红。cron 若重注册最新运行工作区，会在蓝绿切换时
+把流量切回旧代际，因此注册只属于工作区启动。
 
 ## 6. 验收：双账号 + 主动打断自愈
 
@@ -157,27 +161,20 @@ sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.j
 ```
 
 **打断自愈**：把某个账号的 upstream 改坏，再确认它自己恢复且另一个账号全程正常。
+先用 `put-account` 的原参数记录该账号配置，再用下面的原子更新写入一个**编造的**
+无效 upstream（绝不填真实工作区）：
 
 ```bash
-sudo cp /etc/cnb-ai/config/accounts.json /tmp/accounts.bak
-sudo python3 - <<'PY'
-import json
-p = '/etc/cnb-ai/config/accounts.json'
-d = json.load(open(p))
-# 把 upstream 改成一个格式合法（[a-z0-9]+-[0-9]+.cnb.run）但不存在的子域名：
-# 注册表会校验这个形状，所以 <bid> 要换成编造的 id（绝不要填真实工作区）。
-d['accounts']['primary']['upstream'] = '<bid>-9001.cnb.run'
-json.dump(d, open(p, 'w'), indent=2)
-PY
+sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json \
+  put-account --id primary --key-file /root/.cnb/key.primary \
+  --repo <org>/cnb2dsh --port 9002 --reg-token "$(cat /root/.cnb/reg.primary)" \
+  --cnb-token-file /root/.cnb/cnb.primary --upstream ffffffffffff-9002.cnb.run
 watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models -H 'Authorization: Bearer $A'"
 ```
 
-应当在下一次 cron（≤5 分钟）或看门狗（≤1 分钟）内恢复 `200`，并能在
+应当在下一次看门狗（≤1 分钟）内恢复 `200`，并能在
 `journalctl -u cnb-register` 与 `/var/log/cnb-ai-watchdog.log` 看到对应流水。
-恢复后用 `/tmp/accounts.bak` 覆盖回去（或让它自己重新注册）。
-
-2026-11-04 的历史观测：cron 路径约 82 秒恢复。这是当时单账号的结果，不是对当前
-多账号控制器的时长承诺。
+看门狗会用 `REG_TOKEN` 重新注册当前运行工作区；不要保留或恢复注册表备份。
 
 **积分池验收**：写入系统级 Key 后，先确认请求落在链头账号（`show-pool` 的
 `active` 一行），再让链头返回一次「AI credits 用尽」，确认 `pool switch` 日志
@@ -192,19 +189,20 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 1. **生成**：`openssl rand -hex 24`（`PROXY_KEY` 前面加 `sk-`）。首次安装时，`install.sh` 生成的 `register.env` 不会自动成为注册表账号；必须先执行 `put-account`，并把命令打印的 `reg_token` 配置到工作区，否则注册会返回 403。`register.env` 只用于旧版升级导入。
 2. **私密仓库先改** `proxy.yml`。
 3. **注册表**：`put-account --id <账号> --key-file <新 key 文件>`；
-   轮换 `REG_TOKEN` 时同时给 `--reg-token <新值>`，并 `systemctl restart cnb-register`。
-4. **工作区重启**：正常重启走 `start.sh` 自己重读 `imports:`。
-   热重启容易踩坑：`CNB_TOKEN` / `CNB_REPO_SLUG` / `CNB_VSCODE_PROXY_URI`
-   都在 `/etc/profile` 里，非登录 shell 读不到，必须显式传：
+   轮换 `REG_TOKEN` 时同时给 `--reg-token <新值>`。注册服务每次请求都重读注册表，
+   **不需要重启**；用新 token 注册当前健康 URI，确认 `200` 后再继续。
+4. **工作区切换**：不要 `pkill` 或停止仍在服务流量的进程。用旧进程环境启动新代际，
+   新端口与新目录并存，直接验证新 Key 后再注册新 URI：
 
    ```bash
-   getvar() { grep -m1 "^export $1=" /etc/profile | cut -d'"' -f2; }
-   cd /workspace/proxy && pkill -f "node server.mjs"; sleep 1
-   CNB_TOKEN=$(getvar CNB_TOKEN) CNB_REPO_SLUG=$(getvar CNB_REPO_SLUG) \
+   cd /workspace
+   PROXY_PORT=9003 PROXY_RUN_DIR=/workspace/proxy-9003 \
    PROXY_KEY=<新 KEY> REG_TOKEN=<新 TOKEN> REGISTER_URL=https://<域名>/ops/register \
-     nohup node server.mjs > proxy.log 2>&1 &
-   sleep 5 && curl -s 127.0.0.1:9001/health
+     bash deploy/start.sh
    ```
+
+   凭据从旧进程环境或私密 imports 注入，不打印。旧 `9002` 进程只有在没有在途请求、
+   完成日志配对后才能停止；`start.sh` 同端口自检失败也绝不会杀旧进程。
 
 5. **客户端**换 key 并重启。
 6. **双向验收**（含“别的账号没被牵连”）：
@@ -214,7 +212,7 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
    curl -s -o /dev/null -w 'old key: %{http_code}\n' https://<域名>/v1/models -H "Authorization: Bearer <旧>"  # 期望 401
    curl -s -o /dev/null -w 'other:   %{http_code}\n' https://<域名>/v1/models -H "Authorization: Bearer <B 账号>"
    curl -s -o /dev/null -w 'old reg: %{http_code}\n' -X POST https://<域名>/ops/register \
-     -H "X-Reg-Token: <旧 TOKEN>" -H 'Content-Type: application/json' -d '{"uri":"https://<bid>-9001.cnb.run"}'  # 期望 403
+     -H "X-Reg-Token: <旧 TOKEN>" -H 'Content-Type: application/json' -d '{"uri":"https://<bid>-9002.cnb.run"}'  # 期望 403
    ```
 
 系统级 Key 的轮换是另一条独立路径：`put-pool --key-file /root/.cnb/pool.new`
@@ -255,13 +253,12 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 
 诚实记录，免得后续重复推导：
 
-- **多账号并发恢复没有被真机演练过**：单账号的 cron 重注册与看门狗重启路径有
-  2026-11-04/05 的观测；多账号版的状态文件按账号隔离是代码与离线测试保证的，
-  上线后应按 §6 对每个账号各演练一次。
-- **工作区回收时 `start.sh` 自注册这条路径没有被直接观测到**：被观测到的是
-  cron 重注册（82 秒恢复），两者共用同一套 `imports:` + `POST /ops/register`
-  逻辑。2026-11-04→05 夜间确实发生过一次回收且域名跟上了，但在没有抓启动
-  日志之前应把它归功于 cron。
+- **多账号并发恢复没有逐个做故障演练**：2026-12-02 已实际完成四个账号从 `9001`
+  到 `9002` 的蓝绿切换，并验证账号 Key、系统 Key、OpenAI/Anthropic 路由；没有故意
+  制造额度耗尽来验证池切号，真实跨月行为仍由离线测试保证。
+- **工作区回收后的自动启动只验证过组件**：看门狗的 start/重注册路径有历史观测，
+  当前 `start.sh` 的 `{{port}}` 替换、独立运行目录和启动自注册已在四个工作区实跑。
+  自然回收后的整条自动恢复链仍未做受控演练。
 - **积分池的月份边界只由离线测试覆盖**（`tests/test_pool.py` 的
   `PoolMonthBoundaryTests` / `PoolMonthRolloverTests`）；真实的跨月切换发生在
   服务器上，还没有在真机跨过一次自然月。旧状态文件的 mtime 兜底行为也只在

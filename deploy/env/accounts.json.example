@@ -12,7 +12,7 @@
 #   reg_token   shared secret the workspace sends as X-Reg-Token; one per account
 #               so one workspace can never move another account's upstream.
 #   upstream    "<business_id>-<port>.cnb.run"; empty until a workspace registers.
-#   port        workspace proxy port (9001 unless the deploy changed it)
+#   port        workspace proxy port (must match that workspace's PROXY_PORT)
 #   repo        "<org>/<repo>" whose workspace serves this account (watchdog only)
 #   cnb_token   CNB personal access token used by the watchdog for this repo
 #
@@ -23,7 +23,7 @@
 #   chmod 600 /root/.cnb/key.primary /root/.cnb/cnb.primary
 #   python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json \
 #     put-account --id primary --key-file /root/.cnb/key.primary \
-#     --repo <org>/<repo> --port 9001 --reg-token "$(openssl rand -hex 24)" \
+#     --repo <org>/<repo> --port 9002 --reg-token "$(openssl rand -hex 24)" \
 #     --cnb-token-file /root/.cnb/cnb.primary
 #
 # Shape of the live file:
@@ -34,8 +34,8 @@
 #     "primary": {
 #       "key_sha256": "<64 lowercase hex>",
 #       "reg_token": "<16..128 of [A-Za-z0-9_-]>",
-#       "upstream": "aaaaaaaaaaaa-9001.cnb.run",
-#       "port": 9001,
+#       "upstream": "aaaaaaaaaaaa-9002.cnb.run",
+#       "port": 9002,
 #       "repo": "your-org/cnb2dsh",
 #       "cnb_token": "<CNB personal access token>"
 #     }

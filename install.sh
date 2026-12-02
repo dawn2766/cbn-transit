@@ -10,7 +10,7 @@
 # Options:
 #   --domain DOMAIN      your fixed domain (A/AAAA record must already point here)
 #   --email  EMAIL       if given, obtain/renew the certificate with certbot
-#   --port   PORT        workspace proxy port (default 9001)
+#   --port   PORT        workspace proxy port (default 9002)
 #   --skip-tls           do not touch certificates (use an existing pair)
 #   --yes                non-interactive; also implied when stdin is not a terminal
 #
@@ -24,7 +24,7 @@ set -euo pipefail
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOMAIN=""
 EMAIL=""
-PORT="9001"
+PORT="9002"
 SKIP_TLS=0
 ASSUME_YES=0
 
@@ -143,8 +143,8 @@ say "5/8 installing nginx pieces"
 # upstream per request from accounts.json. Remove the old single-upstream map so
 # a stale file cannot mislead an operator.
 if [ -f /etc/nginx/conf.d/cnb-ai-upstream.conf ]; then
-  mv -f /etc/nginx/conf.d/cnb-ai-upstream.conf /etc/nginx/conf.d/cnb-ai-upstream.conf.removed
-  echo "retired /etc/nginx/conf.d/cnb-ai-upstream.conf (upgrades keep it as .removed)"
+  rm -f /etc/nginx/conf.d/cnb-ai-upstream.conf
+  echo "retired /etc/nginx/conf.d/cnb-ai-upstream.conf (obsolete single-upstream map)"
 fi
 install -m 644 "$SRC_DIR/deploy/nginx/conf.d/cnb-imgsanitize.conf" /etc/nginx/conf.d/
 install -m 644 "$SRC_DIR/deploy/nginx/conf.d/cnb-register-ratelimit.conf" /etc/nginx/conf.d/

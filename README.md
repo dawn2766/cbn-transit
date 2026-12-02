@@ -4,7 +4,7 @@
 
 再提供一把**系统级 Key**，把多个账号的 AI 积分按优先级串成一条链：只有账号额度见底时才切到下一个并记住当前账号；跨月后指针自动回到链头。账号级 Key 与系统级 Key 同地址并存。工作区内的适配层（Node 代理与配额 CLI）是独立仓库 `cnb2dsh`，本仓库是它之外的中转层。
 
-需要它的原因是工作区端口代理打印的 `https://<bid>-9001.cnb.run` 有三个问题：**子域名随工作区换代漂移（实测 12–18 小时）**、**网关有 10 MiB 请求体上限，并对部分提示词指纹返回 `400/11128`**、**工作区会被回收并休眠**。本仓库用一个永久域名包住它们。
+需要它的原因是工作区端口代理打印的 `https://<bid>-9002.cnb.run` 有三个问题：**子域名随工作区换代漂移（实测 12–18 小时）**、**网关有 10 MiB 请求体上限，并对部分提示词指纹返回 `400/11128`**、**工作区会被回收并休眠**。本仓库用一个永久域名包住它们。
 
 配套的 DSH 插件 **[dsh-cbn-credits](https://github.com/dawn2766/dsh-cbn-credits)** 把这条链搬进 DeepSeek Harness 的设置页：列出各账号的 AI 积分与核时，导入系统级 Key 后查看当前在用账号、拖动调整优先级、随时改用其他账号。本仓库负责中转层，插件只是它的客户端之一。
 
@@ -15,7 +15,7 @@
 | 固定域名 | 永久域名 + 工作区自注册；切换上游不 reload nginx、不重启中继 |
 | 多账号 | 一个域名服务多个 CNB 账号；**API 地址不变，换 Key 即换账号额度** |
 | 积分池 | 一个**系统级 Key** 按优先级消耗多个账号的 AI 积分；只有「AI credits 用尽」才切号并记住当前账号；指针按月失效 |
-| 双重自愈 | CNB 侧 5 分钟 cron 重注册；服务器侧看门狗每分钟逐账号探活，确认代际未变才重启工作区 |
+| 双重自愈 | 工作区启动自注册；服务器侧看门狗每分钟逐账号探活，确认注册目标失效才修复；CNB cron 只保证工作区存在，不重注册运行代际 |
 | 请求体准入 | 含图请求只受网关 **10 MiB** 请求体上限约束；装得下的图片不做任何处理，只有确实超限才压缩/省略最旧图片 |
 | 指纹中和 | 仅替换 `system`/`developer`/`assistant` 中两处会触发 `400/11128` 的子串；用户轮次与图片字节不动 |
 | 配对修复 | 仅在本地确实修复了工具配对时重试一次 `11133`，不盲目重放 |
@@ -91,9 +91,9 @@ curl -s -X POST $D/pool/state -H "Authorization: Bearer $K" -H 'Content-Type: ap
 | 任务 | 触发 | 作用 |
 |---|---|---|
 | `$: vscode:` | 页面点「云开发」 | 跑 `deploy/start.sh` 启动 `server.mjs`，打印 `PROXY_URI` |
-| `main: "crontab: */5 * * * *":` | 每 5 分钟 | 无运行工作区则启动，有则重注册 |
+| `main: "crontab: */5 * * * *":` | 每 5 分钟 | 无运行工作区则启动；绝不重注册或停止运行代际 |
 
-两个任务都从该账号的**私有仓库** `imports: proxy.yml`（见下一步），`env:` 里只放非密钥值（如 `REGISTER_URL`）；完整模板见 [docs/DEPLOYMENT.md §5](docs/DEPLOYMENT.md)。`vscode` 服务要设 `keepAliveTimeout: 18h`，否则会被约 10 分钟回收一次。启动后日志应出现 `proxy self-check: health OK` 与 `registered upstream to relay`。注册失败**非致命**（cron 兜底），不要改成 `exit 1`。cron 键必须写在与默认分支对应的分支键下，否则静默不触发。
+只有 `vscode` 任务从该账号的**私有仓库** `imports: proxy.yml` 读取密钥（见下一步）；cron 不需要也不应导入注册密钥。`vscode` 服务要设 `keepAliveTimeout: 18h`，否则会被约 10 分钟回收一次。启动后日志应出现 `proxy self-check: health OK` 与 `registered upstream to relay`。注册失败**非致命**（服务器看门狗负责修复），不要改成 `exit 1`。cron 键必须写在与默认分支对应的分支键下，否则静默不触发。
 
 ### 3. 秘钥仓库隔离（每个账号一个）
 
@@ -167,7 +167,7 @@ printf '%s' '<CNB 个人令牌>'                          | sudo tee /root/.cnb/
 sudo chmod 600 /root/.cnb/key.<id> /root/.cnb/cnb.<id>
 
 sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json \
-  put-account --id <id> --key-file /root/.cnb/key.<id> --repo <org>/cnb2dsh --port 9001 \
+  put-account --id <id> --key-file /root/.cnb/key.<id> --repo <org>/cnb2dsh --port 9002 \
   --reg-token "$(openssl rand -hex 24)" --cnb-token-file /root/.cnb/cnb.<id>
 ```
 
@@ -235,14 +235,14 @@ BASE_URL=https://<域名> PROXY_KEY=<A 账号 Key> OTHER_KEY=<B 账号 Key> ./sm
 | HTML 413 / `413 … limit 10.00MB` | 前者是别的 nginx 层加了 `client_max_body_size`（本仓库 vhost 是 `0`）；后者是网关硬上限，减少图片或压缩历史 |
 | 流式一次性返回 | `proxy_buffering` 未关 |
 
-重注册（不必等 cron）：
+重注册（端口必须与注册表中该账号的 `port` 一致）：
 
 ```bash
 curl -X POST https://<域名>/ops/register -H "X-Reg-Token: <该账号的 REG_TOKEN>" \
-  -H 'Content-Type: application/json' -d '{"uri":"https://<bid>-9001.cnb.run"}'
+  -H 'Content-Type: application/json' -d '{"uri":"https://<bid>-9002.cnb.run"}'
 ```
 
-密钥轮换顺序（**按账号**，不影响其它账号）：生成 → 更新该账号秘钥仓库 → 更新注册表里的 Key 摘要与/或 `REG_TOKEN` → 重启该账号工作区 → 客户端换 Key → 验收「新 Key 200 / 旧 Key 401 / 其它账号 Key 仍 200」。证书续期后务必复查 vhost 仍把 API 路径指向中继，再 `nginx -t`。逐层排查与紧急处置见 [docs/OPERATIONS.md](docs/OPERATIONS.md)，部署前的判断与密钥轮换见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
+密钥轮换顺序（**按账号**，不影响其它账号）：生成 → 更新该账号秘钥仓库 → 更新注册表里的 Key 摘要与/或 `REG_TOKEN` → 蓝绿切换工作区并排空旧代际 → 客户端换 Key → 验收「新 Key 200 / 旧 Key 401 / 其它账号 Key 仍 200」。证书续期后务必复查 vhost 仍把 API 路径指向中继，再 `nginx -t`。逐层排查与紧急处置见 [docs/OPERATIONS.md](docs/OPERATIONS.md)，部署前的判断与密钥轮换见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
 ## 仓库结构
 
