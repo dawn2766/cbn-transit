@@ -19,9 +19,9 @@ The relay uses it as follows:
   therefore reads as "unset", which restores the head of the chain -- and the
   check is one string compare on the request path, with no timer and no write.
 * any other refusal is returned as-is and never switches accounts;
-* a transport failure (no response at all) may fail over to the next account
-  without moving the cursor: the account is unreachable, not spent, and calling
-  it "out of credits" would strand the pool on a working account forever.
+* a transport failure (no response at all) is answered as a retryable 503 for the
+  same reason: it says the workspace is unreachable, not that its credits are
+  gone, so it neither moves the cursor nor spends the next member's attempt.
 
 The cursor is a preference, not a lock: two concurrent requests that both find
 the pool spent may both advance it, which lands on the same next account.

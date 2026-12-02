@@ -180,7 +180,7 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
         reservation = relay._body_buffers.reserve(len(body))
         upstream = response(200)
         with mock.patch.object(relay, 'open_upstream', return_value=upstream) as opening:
-            result = prepared_handler()._prepare_response(
+            result, _, _ = prepared_handler()._prepare_response(
                 body, reservation, 'https://workspace', 1024, {'Content-Type': 'application/octet-stream'})
         self.assertIs(result, upstream)
         self.assertEqual(opening.call_args.args[1], body)
@@ -255,7 +255,7 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
         reservation = relay._body_buffers.reserve(len(body))
         upstream = response(200)
         with mock.patch.object(relay, 'open_upstream', return_value=upstream) as opening:
-            result = prepared_handler()._prepare_response(
+            result, _, _ = prepared_handler()._prepare_response(
                 body, reservation, 'https://workspace', 1024, {'Content-Type': 'application/json'})
         self.assertIs(result, upstream)
         sent = opening.call_args.args[1]
@@ -357,7 +357,7 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
         reservation = relay._body_buffers.reserve(len(body))
         with (mock.patch.dict(relay.CONF, {'body_buffer_bytes': len(body) * 4}),
               mock.patch.object(relay, 'open_upstream', side_effect=[original, repaired]) as opening):
-            result = prepared_handler()._prepare_response(
+            result, _, _ = prepared_handler()._prepare_response(
                 body, reservation, 'https://workspace', len(body) * 2, {'Content-Type': 'application/json'})
         self.assertIs(result, repaired)
         self.assertEqual(opening.call_count, 2)
@@ -378,7 +378,7 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
         original = response(400, b'{"code":11133}')
         reservation = relay._body_buffers.reserve(len(body))
         with mock.patch.object(relay, 'open_upstream', return_value=original) as opening:
-            result = prepared_handler()._prepare_response(
+            result, _, _ = prepared_handler()._prepare_response(
                 body, reservation, 'https://workspace', len(body) * 4, {'Content-Type': 'application/json'})
         self.assertEqual(result, (400, b'{"code":11133}'))
         self.assertEqual(opening.call_count, 1)
@@ -393,7 +393,7 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
         self.assertTrue(relay._repair_gate.acquire(blocking=False))
         try:
             with mock.patch.object(relay, 'open_upstream', return_value=original) as opening:
-                result = prepared_handler()._prepare_response(
+                result, _, _ = prepared_handler()._prepare_response(
                     body, reservation, 'https://workspace', len(body) * 4, {'Content-Type': 'application/json'})
         finally:
             relay._repair_gate.release()
@@ -417,7 +417,7 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
               mock.patch.dict(relay.CONF, {'body_buffer_bytes': len(body) * 2}),
               mock.patch.object(relay, 'open_upstream', return_value=original) as opening):
             reservation = buffers.reserve(len(body))
-            result = prepared_handler()._prepare_response(
+            result, _, _ = prepared_handler()._prepare_response(
                 body, reservation, 'https://workspace', len(body) * 2, {'Content-Type': 'application/json'})
             self.assertEqual(buffers.used, len(body))
             reservation.release()
@@ -439,7 +439,7 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
         before = relay.time.monotonic()
         with mock.patch.object(relay, '_body_buffers', buffers), \
              mock.patch.object(relay, 'open_upstream', return_value=original) as opening:
-            result = prepared_handler()._prepare_response(
+            result, _, _ = prepared_handler()._prepare_response(
                 body, reservation, 'https://workspace', 4096, {'Content-Type': 'application/json'})
         self.assertEqual(result, (413, b'{"error":{"max_body_bytes":%d}}' % cap))
         self.assertEqual(opening.call_count, 1)
@@ -624,7 +624,8 @@ class BodyBufferTests(RelayStateMixin, unittest.TestCase):
               mock.patch.dict(relay.CONF, {'body_buffer_bytes': 32}),
               registry_upstream('https://workspace'),
               mock.patch.object(relay, 'body_limit', return_value=32),
-              mock.patch.object(relay.Handler, '_prepare_response', return_value=fake_response),
+              mock.patch.object(relay.Handler, '_prepare_response',
+                                return_value=(fake_response, 'https://workspace', 'primary')),
               mock.patch.object(relay.Handler, '_handle_response') as handling):
             handler = self.handler(b'{}')
             handler.do_POST()

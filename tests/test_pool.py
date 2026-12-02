@@ -575,6 +575,76 @@ class PoolRoutingTests(PoolStateMixin):
         self.assertEqual(len(contacted), 1)
         self.assertEqual(self.active(), '')
 
+    def test_a_lone_callable_member_still_gets_its_own_key(self):
+        # With one member left the pool has no failover, but the system key is
+        # still not a workspace credential: sending it verbatim would earn a 401
+        # from every attempt while a working account sat one substitution away.
+        for chain, upstreams in ((('alpha',), None),
+                                 (('alpha', 'beta', 'gamma'), {'beta': '', 'gamma': ''})):
+            with self.subTest(chain=chain):
+                self.write(doc(chain=chain, upstreams=upstreams))
+                seen = []
+
+                def opening(url, body, headers, method='POST'):
+                    seen.append(headers.get('Authorization'))
+                    return streamed()
+
+                with mock.patch.object(cnb_accounts, '_KEY_DIR', str(self.keydir)), \
+                        mock.patch.object(relay, 'open_upstream', side_effect=opening):
+                    self.handler(SYSTEM_KEY)._post_completions()
+                self.assertEqual(seen, ['Bearer ' + KEY_A])
+
+    def test_an_account_key_completion_keeps_its_own_credential(self):
+        # The pool hands its whole target list down even for one account; the
+        # account-key route must still forward the caller's key unchanged.
+        self.write()
+        seen = []
+
+        def opening(url, body, headers, method='POST'):
+            seen.append((url, headers.get('Authorization')))
+            return streamed()
+
+        with mock.patch.object(cnb_accounts, '_KEY_DIR', str(self.keydir)), \
+                mock.patch.object(relay, 'open_upstream', side_effect=opening):
+            self.handler(KEY_B)._post_completions()
+        self.assertEqual(seen, [('https://' + HOST_B + '/v1/chat/completions',
+                                 'Bearer ' + KEY_B)])
+
+    def test_a_forward_with_no_callable_member_answers_503(self):
+        # Nothing was sent, so there is no upstream answer to relay; the request
+        # must still be answered rather than dropped with no reply at all.
+        self.write()
+        for member in ('alpha', 'beta', 'gamma'):
+            (self.keydir / ('key.' + member)).unlink(missing_ok=True)
+        handler = self.handler(SYSTEM_KEY, path='/v1/models', body=b'')
+        handler.command = 'GET'
+        handler.headers = {'Authorization': 'Bearer ' + SYSTEM_KEY}
+        with mock.patch.object(cnb_accounts, '_KEY_DIR', str(self.keydir)), \
+                mock.patch.object(relay, 'open_upstream') as opening:
+            handler._forward('GET')
+        opening.assert_not_called()
+        self.assertEqual(handler._send.call_args.args[0], 503)
+
+    def test_a_refusal_after_a_failover_is_attributed_to_the_member_that_answered(self):
+        # The recycle check probes the workspace that actually refused; naming
+        # the pass's first member would probe a working origin and answer the
+        # client a raw 401 instead of a retryable 503.
+        self.write()
+        stale_401 = b'{"error":{"message":"invalid api key","type":"auth_error"}}'
+        probed = []
+
+        def opening(url, body, headers, method='POST'):
+            return buffered(400, QUOTA_400) if 'alphawork' in url else buffered(401, stale_401)
+
+        handler = self.handler(SYSTEM_KEY)
+        with mock.patch.object(cnb_accounts, '_KEY_DIR', str(self.keydir)), \
+                mock.patch.object(relay, 'open_upstream', side_effect=opening), \
+                mock.patch.object(relay, 'upstream_alive',
+                                  side_effect=lambda base: probed.append(base) or False):
+            handler._post_completions()
+        self.assertEqual(probed, ['https://' + HOST_B])
+        self.assertEqual(handler._send.call_args.args[0], 503)
+
     def test_a_member_without_a_workspace_is_skipped_not_counted_as_spent(self):
         self.write(doc(upstreams={'alpha': ''}))
         contacted = self.attempt(self.handler(SYSTEM_KEY),
@@ -685,6 +755,28 @@ class PoolRoutingTests(PoolStateMixin):
                 mock.patch.object(relay, 'open_upstream', side_effect=opening):
             handler._forward('GET')
         self.assertEqual(captured['headers']['Authorization'], 'Bearer ' + KEY_A)
+
+    def test_an_account_key_running_out_of_credits_does_not_touch_the_pool(self):
+        # The pool cursor is shared state: an account-key caller spending its own
+        # account dry says nothing about which member the pool should use next.
+        budget = b'{"errcode":402,"errmsg":"AI credits exhausted"}'
+        self.write()
+        for path, command in (('/v1/chat/completions', 'POST'), ('/v1/messages', 'POST'),
+                              ('/v1/models', 'GET')):
+            with self.subTest(path=path):
+                Path(self.state).unlink(missing_ok=True)
+                self.reset()
+                handler = self.handler(KEY_A, path=path,
+                                       body=b'' if command == 'GET' else b'{"model":"m"}')
+                handler.command = command
+                with mock.patch.object(cnb_accounts, '_KEY_DIR', str(self.keydir)), \
+                        mock.patch.object(relay, 'open_upstream',
+                                          return_value=buffered(400, budget)) as opening:
+                    handler.do_POST() if command == 'POST' else handler._forward(command)
+                # Its own refusal, answered as-is, and no pool state written.
+                self.assertEqual(handler._send.call_args.args[0], 400)
+                self.assertEqual(opening.call_count, 1)
+                self.assertFalse(Path(self.state).exists())
 
     def test_a_member_without_a_readable_key_is_skipped(self):
         # A missing key file means the member cannot be called at all; sending the

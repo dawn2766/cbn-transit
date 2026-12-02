@@ -1244,6 +1244,9 @@ class Handler(BaseHTTPRequestHandler):
                 response.close()
             if not self._quota_switch(account_id, buffered, targets, index):
                 return self._handle_response(response, base, account_id, buffered)
+        # Every candidate was skipped for want of a readable key, so nothing was
+        # sent and nothing was answered; say so instead of dropping the request.
+        return self._unavailable()
 
     def _handle_response(self, resp, base, account_id='', buffered=None):
         """Answer one upstream outcome, streaming a live 2xx/5xx as it arrives.
@@ -1278,7 +1281,13 @@ class Handler(BaseHTTPRequestHandler):
         Returns True when the caller should try the next chain member. A refusal
         that is not about credits -- or one that arrives after every member has
         been tried -- is answered as-is: the pool never retries a spent round.
+
+        An account-key caller is not on the pool at all: its own account running
+        out of credits must neither move the pool's cursor nor be logged as the
+        pool running dry.
         """
+        if not getattr(targets, 'pooled', False):
+            return False
         status, payload = buffered
         if not cnb_pool.quota_exhausted(status, payload):
             return False
@@ -1385,14 +1394,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json_error(400, 'incomplete request body')
             headers = {key: self.headers[key] for key in
                        ('Authorization', 'Content-Type', 'Accept', 'User-Agent') if self.headers.get(key)}
-            outcome = self._prepare_response(body, reservation, targets[0][1], limit, headers,
-                                             targets=targets if len(targets) > 1 else None)
+            # Always hand over the whole target list: a pool caller needs each
+            # member's own key substituted even when only one member is callable,
+            # since no workspace accepts the system key.
+            settled = self._prepare_response(body, reservation, targets[0][1], limit, headers,
+                                             targets=targets)
             body = None
             reservation.release()
             reservation = None
-            if outcome is None:
+            if settled is None:
                 return self._unavailable()
-            return self._handle_response(outcome, targets[0][1], targets[0][0])
+            return self._handle_response(*settled)
         finally:
             body = None
             if reservation is not None:
@@ -1408,20 +1420,27 @@ class Handler(BaseHTTPRequestHandler):
         request, so redoing it per account would make a switch cost milliseconds
         and could hand an already-rewritten body to `prepare_client_body` twice.
 
+        Returns `(outcome, base, account_id)` for the account that produced the
+        final answer -- after a failover that is the new account, not the first
+        one, so the caller's recycle/log attribution names the account that
+        actually refused. None means every candidate was skipped.
+
         `limit` is the workspace's advertised upload capacity; it only bounds the
         later tool-pairing repair. The JSON rewrite pass is bounded by the fixed
         gateway wire budget instead, so the two limits stay independent.
         """
+        order = targets or [(None, base)]
+        account_id = order[0][0]
         input_bytes = len(body)
         started = time.monotonic()
         try:
             body, neutralized, stats = prepare_client_body(body, reservation, GATEWAY_BODY_BYTES)
         except BodyBufferBusy:
-            return 503, _dump({'error': {'message': 'relay request buffers or image processor are busy; retry shortly',
-                                       'type': 'relay_busy'}})
+            return (503, _dump({'error': {'message': 'relay request buffers or image processor are busy; retry shortly',
+                                          'type': 'relay_busy'}})), base, account_id
         except (BodyBufferLimit, RequestImageLimit) as exc:
-            return 413, _dump({'error': {'message': str(exc), 'type': 'invalid_request_error',
-                                       'max_body_bytes': exc.limit}})
+            return (413, _dump({'error': {'message': str(exc), 'type': 'invalid_request_error',
+                                          'max_body_bytes': exc.limit}})), base, account_id
         if neutralized:
             note('neutralized client fingerprint tokens=%d input_bytes=%d output_bytes=%d'
                  % (neutralized, input_bytes, len(body)))
@@ -1437,10 +1456,12 @@ class Handler(BaseHTTPRequestHandler):
             if attempt_headers is None:
                 continue
             outcome = self._send_completion(body, reservation, target_base, limit, attempt_headers)
-            if account_id is None or not isinstance(outcome, tuple):
-                return outcome
+            if outcome is None:
+                return None
+            if not pooled or not isinstance(outcome, tuple):
+                return outcome, target_base, account_id or ''
             if not self._quota_switch(account_id, outcome, order, index):
-                return outcome
+                return outcome, target_base, account_id
         return None
 
     def _send_completion(self, body, reservation, base, limit, headers):
