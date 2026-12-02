@@ -1,4 +1,4 @@
-# cbn-transit
+# cnb-relay
 
 把 CNB 平台的模型转成一个**域名固定**、可直连的 OpenAI / Anthropic 兼容 API，并让**多个 CNB 账号共用一个域名**：客户端换一个 API Key 就用另一个账号的额度。
 
@@ -6,7 +6,7 @@
 
 需要它的原因是工作区端口代理打印的 `https://<bid>-9002.cnb.run` 有三个问题：**子域名随工作区换代漂移（实测 12–18 小时）**、**网关有 10 MiB 请求体上限，并对部分提示词指纹返回 `400/11128`**、**工作区会被回收并休眠**。本仓库用一个永久域名包住它们。
 
-配套的 DSH 插件 **[dsh-cbn-credits](https://github.com/dawn2766/dsh-cbn-credits)** 把这条链搬进 DeepSeek Harness 的设置页：列出各账号的 AI 积分与核时，导入系统级 Key 后查看当前在用账号、拖动调整优先级、随时改用其他账号。本仓库负责中转层，插件只是它的客户端之一。
+配套的 DSH 插件 **[dsh-cnb-credits](https://github.com/dawn2766/dsh-cnb-credits)** 把这条链搬进 DeepSeek Harness 的设置页：列出各账号的 AI 积分与核时，导入系统级 Key 后查看当前在用账号、拖动调整优先级、随时改用其他账号。本仓库负责中转层，插件只是它的客户端之一。
 
 ## 能力
 
@@ -74,7 +74,7 @@ curl -s -X POST $D/pool/state -H "Authorization: Bearer $K" -H 'Content-Type: ap
 
 ## 部署
 
-### 1. CBN 账号与权限
+### 1. CNB 账号与权限
 
 每个账号都要：注册 <https://cnb.cool>、创建**组织**、把代码仓库与秘钥仓库放在其下。上游是 `https://api.cnb.cool/<org>/<repo>/-/ai-ide/v2/chat/completions`，需要**工作区网络 + 流水线注入的 `CNB_TOKEN`**（平台凭证，不是页面 API Key）。AI credits、开发核时、CI 核时**分开计量**，按账号各算各的。每个账号要生成两类密钥（统一 `openssl rand -hex 24`）：
 
@@ -119,7 +119,7 @@ git log -p -- .cnb.yml | grep -E 'sk-[0-9a-f]{16,}' && echo "历史已泄露 →
 前置：一个可编辑 DNS 的域名、一台公网 VPS（443 对公网开放，供工作区回连注册），装有 `nginx`、`python3`、`pillow`。
 
 ```bash
-git clone https://github.com/dawn2766/cbn-transit.git && cd cbn-transit
+git clone https://github.com/dawn2766/cnb-relay.git && cd cnb-relay
 sudo ./install.sh --domain ai.example.com --email you@example.com
 ```
 

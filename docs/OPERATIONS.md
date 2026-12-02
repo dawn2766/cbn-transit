@@ -265,7 +265,7 @@ sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.j
 ```
 
 中继按注册表 mtime 热加载，**不需要重启**。轮换后记得把客户端与 DSH 里的
-`CBN_POOL_API_KEY` 一起换掉。
+`CNB_POOL_API_KEY` 一起换掉。
 
 ## 常规体检与证书
 

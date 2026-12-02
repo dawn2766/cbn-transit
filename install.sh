@@ -1,5 +1,5 @@
 #!/bin/bash
-# install.sh - install / refresh the multi-account CBN relay on the relay VPS.
+# install.sh - install / refresh the multi-account CNB relay on the relay VPS.
 #
 # Idempotent: safe to re-run after a `git pull`. It installs files, renders the
 # nginx vhost for your domain, seeds the account registry, and restarts the

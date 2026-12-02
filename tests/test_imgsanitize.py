@@ -1,7 +1,7 @@
 """Offline relay regressions. Bodies and images are synthetic; no live traffic.
 
 Ported from cnb2dsh/test/imgsanitize_test.py and adapted to the current
-cbn-transit relay:
+cnb-relay:
 
 * ``compatible_client_body(body, reservation)`` is now
   ``prepare_client_body(body, reservation, limit)`` returning

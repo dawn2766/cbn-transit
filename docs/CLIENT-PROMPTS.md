@@ -51,7 +51,7 @@
 
 ## 验证
 
-- 真实 DSH 运行链 CBN provider 返回 `OK`，退出码 0。
+- 真实 DSH 运行链 CNB provider 返回 `OK`，退出码 0。
 - 完整的 DSH 桌面系统提示词（含 Web GUI 中 Agent Teams 段落）经中转端返回 200。
 - 中性请求与含同样字样的 `user` 请求返回 200 且未被改写。
 - 两个账号各自跑一遍：每个账号的 Key 都必须拿到 200，且日志里 `account=` 不同。
