@@ -5,7 +5,7 @@ cnb-relay:
 
 * ``compatible_client_body(body, reservation)`` is now
   ``prepare_client_body(body, reservation, limit)`` returning
-  ``(body, neutralized, stats)``.
+  ``(body, stats)``.
 * upstream calls go through ``open_upstream`` (a pooled http.client
   connection), no longer through a urllib opener.
 * the relay now applies the 10 MiB gateway wire/image budget. A fake base64
@@ -207,7 +207,12 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
             self.assertEqual(relay._positive_int_env('CNB_RELAY_LISTEN_PORT', 9004), 9005)
 
     @staticmethod
-    def fingerprint_body():
+    def client_prompt_body():
+        """A body carrying a client prompt the gateway may refuse.
+
+        The relay must forward it byte-exact: prompt rewriting belongs to the
+        caller (cnb2dsh), not to this proxy.
+        """
         return relay._dump({'model': 'deepseek-v4.1-flash', 'messages': [
             {'role': 'system', 'content': 'You are an AI agent powered by DeepSeek Harness.'},
             {'role': 'developer', 'content': [
@@ -219,39 +224,8 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
             {'role': 'tool', 'content': 'DeepSeek Harness'},
         ]})
 
-    def test_fingerprints_are_neutralized_only_in_scanned_roles(self):
-        doc = json.loads(self.fingerprint_body())
-        self.assertEqual(relay.neutralize_client_fingerprints(doc), 3)
-        self.assertEqual(doc['messages'][0]['content'], 'You are an AI agent powered by DeepSeek.')
-        self.assertEqual(doc['messages'][1]['content'][0]['text'], 'Tokens prefixed with (at) are paths.')
-        self.assertEqual(doc['messages'][1]['content'][1]['type'], 'image_url')
-        self.assertEqual(doc['messages'][2]['content'], 'DeepSeek answered.')
-        self.assertEqual(doc['messages'][3]['content'],
-                         'DeepSeek Harness and Tokens prefixed with @ are paths.')
-        self.assertEqual(doc['messages'][4]['content'], 'DeepSeek Harness')
-
-    def test_nested_and_non_string_text_fields_are_scanned(self):
-        doc = {'messages': [
-            {'role': 'assistant', 'content': [
-                {'type': 'thinking', 'text': 'DeepSeek Harness reasoning'},
-                {'type': 'text', 'text': 'DeepSeek Harness answer'},
-            ]},
-            {'role': 'system', 'content': {'type': 'text', 'text': 'DeepSeek Harness dict'}},
-            {'role': 'developer', 'content': [{'type': 'text', 'parts': [
-                {'type': 'text', 'text': 'DeepSeek Harness parts'}]}]},
-            {'role': 'assistant', 'content': None, 'tool_calls': [
-                {'function': {'name': 'f', 'arguments': '{"t":"DeepSeek Harness"}'}}]},
-        ]}
-        self.assertEqual(relay.neutralize_client_fingerprints(doc), 4)
-        self.assertEqual(doc['messages'][0]['content'][0]['text'], 'DeepSeek reasoning')
-        self.assertEqual(doc['messages'][0]['content'][1]['text'], 'DeepSeek answer')
-        self.assertEqual(doc['messages'][1]['content']['text'], 'DeepSeek dict')
-        self.assertEqual(doc['messages'][2]['content'][0]['parts'][0]['text'], 'DeepSeek parts')
-        self.assertEqual(doc['messages'][3]['tool_calls'][0]['function']['arguments'],
-                         '{"t":"DeepSeek Harness"}')
-
-    def test_fingerprint_body_is_rewritten_before_upstream(self):
-        body = self.fingerprint_body()
+    def test_client_prompt_is_forwarded_byte_exact(self):
+        body = self.client_prompt_body()
         reservation = relay._body_buffers.reserve(len(body))
         upstream = response(200)
         with mock.patch.object(relay, 'open_upstream', return_value=upstream) as opening:
@@ -259,39 +233,19 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
                 body, reservation, 'https://workspace', 1024, {'Content-Type': 'application/json'})
         self.assertIs(result, upstream)
         sent = opening.call_args.args[1]
-        self.assertNotEqual(sent, body)
-        fixed = json.loads(sent)
-        self.assertEqual(fixed['messages'][0]['content'], 'You are an AI agent powered by DeepSeek.')
-        self.assertEqual(fixed['messages'][1]['content'][0]['text'], 'Tokens prefixed with (at) are paths.')
-        # The tiny healthy image must survive the rewrite untouched.
-        self.assertEqual(fixed['messages'][1]['content'][1]['image_url']['url'], TINY_PNG)
+        self.assertIs(sent, body, 'the relay must not rewrite prompt text')
         self.assertEqual(opening.call_count, 1)
         reservation.release()
         self.assertEqual(relay._body_buffers.used, 0)
 
-    def test_body_without_fingerprint_is_byte_exact(self):
+    def test_body_without_images_is_byte_exact(self):
         body = b'not JSON\x00\xff\r\n exact payload'
         reservation = relay._body_buffers.reserve(len(body))
-        # Current API: (body, neutralized, stats); stats is None when the body
-        # never needed the JSON/image path at all.
-        sent, changed, stats = relay.prepare_client_body(body, reservation, relay.GATEWAY_BODY_BYTES)
+        # Current API: (body, stats); stats is None when the body never needed
+        # the JSON/image path at all.
+        sent, stats = relay.prepare_client_body(body, reservation, relay.GATEWAY_BODY_BYTES)
         self.assertIs(sent, body)
-        self.assertEqual(changed, 0)
         self.assertIsNone(stats)
-        reservation.release()
-        self.assertEqual(relay._body_buffers.used, 0)
-
-    def test_body_above_fingerprint_parse_bound_is_byte_exact(self):
-        # The bound guards the fingerprint scan only, so the body is still walked
-        # (for images, here none) but its bytes must reach the workspace intact.
-        body = relay._dump({'model': 'deepseek-v4.1-flash', 'messages': [
-            {'role': 'system', 'content': 'You are an AI agent powered by DeepSeek Harness.'}]})
-        reservation = relay._body_buffers.reserve(len(body))
-        with mock.patch.object(relay, '_FINGERPRINT_MAX_BYTES', len(body) - 1):
-            sent, changed, stats = relay.prepare_client_body(body, reservation, relay.GATEWAY_BODY_BYTES)
-        self.assertIs(sent, body)
-        self.assertEqual(changed, 0)
-        self.assertEqual(stats, {'images': 0, 'removed': 0, 'compressed': 0})
         reservation.release()
         self.assertEqual(relay._body_buffers.used, 0)
 
@@ -303,9 +257,8 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
         body = relay._dump({'model': 'm', 'messages': [
             {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': TINY_PNG}}]}]})
         reservation = relay._body_buffers.reserve(len(body))
-        sent, changed, stats = relay.prepare_client_body(body, reservation, relay.GATEWAY_BODY_BYTES)
+        sent, stats = relay.prepare_client_body(body, reservation, relay.GATEWAY_BODY_BYTES)
         self.assertIs(sent, body)
-        self.assertEqual(changed, 0)
         self.assertIsNone(stats)
         reservation.release()
         self.assertEqual(relay._body_buffers.used, 0)
@@ -322,11 +275,10 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
         try:
             with (mock.patch.object(image_budget, 'GATEWAY_BODY_BYTES', 100 * 1024),
                   mock.patch.object(relay, '_NO_PARSE_BYTES', 20 * 1024)):
-                sent, changed, stats = relay.prepare_client_body(body, reservation, 100 * 1024)
+                sent, stats = relay.prepare_client_body(body, reservation, 100 * 1024)
         finally:
             reservation.release()
         self.assertNotEqual(sent, body)
-        self.assertEqual(changed, 0)
         self.assertEqual(stats, {'images': 1, 'removed': 0, 'compressed': 1})
         self.assertLess(len(sent), len(body))
         self.assertEqual(relay._body_buffers.used, 0)
@@ -404,7 +356,7 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
         self.assertEqual(relay._body_buffers.used, 0)
 
     def test_repair_budget_failure_keeps_original_error_and_releases(self):
-        # No image and no fingerprint in this body, so prepare_client_body takes
+        # No image in this body, so prepare_client_body takes
         # the byte-exact early return and does not grow the reservation. The
         # only admission failure left is the repair attempt's 4x reservation.
         body = relay._dump({'model': 'm', 'messages': [
@@ -1056,7 +1008,6 @@ class ImageBudgetTests(RelayStateMixin, unittest.TestCase):
         # Regression: `_select_images` ranked candidates by `image.size[...]`, and
         # a fitting body whose image has no header parser (GIF) reached that sort
         # with `size = None`, raising TypeError instead of forwarding the body.
-        # A fingerprint makes the body parse, which is exactly the real DSH shape.
         buffer = io.BytesIO()
         random.seed(7)
         picture = Image.new('RGB', (700, 700))
@@ -1068,16 +1019,19 @@ class ImageBudgetTests(RelayStateMixin, unittest.TestCase):
                            'fixture must be big enough to be a re-encode candidate')
         url = 'data:image/gif;base64,' + base64.b64encode(raw).decode('ascii')
         body = relay._dump({'model': 'm', 'messages': [
-            {'role': 'system', 'content': 'You are an AI agent powered by DeepSeek Harness.'},
+            {'role': 'system', 'content': 'system prompt'},
             {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': url}}]}]})
         self.assertLess(len(body), image_budget.GATEWAY_BODY_BYTES)
         reservation = relay._body_buffers.reserve(1)
         try:
-            sent, neutralized, stats = relay.prepare_client_body(
-                body, reservation, image_budget.GATEWAY_BODY_BYTES)
+            # Force the image path: the regression is in the image walker, and a
+            # body under _NO_PARSE_BYTES would return before reaching it.
+            with mock.patch.object(relay, '_NO_PARSE_BYTES', 0):
+                sent, stats = relay.prepare_client_body(
+                    body, reservation, image_budget.GATEWAY_BODY_BYTES)
         finally:
             reservation.release()
-        self.assertEqual(neutralized, 1)
+        self.assertIs(sent, body)
         self.assertEqual(stats, {'images': 1, 'removed': 0, 'compressed': 0})
         out_url = json.loads(sent)['messages'][1]['content'][0]['image_url']['url']
         self.assertEqual(out_url, url)

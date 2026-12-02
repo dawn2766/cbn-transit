@@ -18,10 +18,9 @@ planned before decoding; a single codec pass precedes oldest-first omission.
 Healthy bodies pass through unchanged. Request buffers are released before
 streaming replies, so a long reply does not hold upload quota.
 
-A 400/code 11128 is caused by two exact client-prompt fingerprints in
-system/developer/assistant text. Those words are replaced with readable
-equivalents before forwarding; user and tool turns stay untouched. Bodies
-without a fingerprint remain byte-exact.
+A 400/code 11128 is the gateway refusing a client prompt. The caller owns that
+rewrite (cnb2dsh neutralizes it before the request reaches the relay); the relay
+forwards bodies byte-exact and does not inspect prompt text.
 
 A 400/code 11133 permits one changed attempt only when local tool-history repair
 actually changes pairing. This cold JSON parse is serialized and reserves extra
@@ -84,16 +83,6 @@ _cap_lock = threading.Lock()
 _capability = {'base': None, 'limit': CONF['body_buffer_bytes'], 'retry_at': 0.0}
 _repair_gate = threading.Lock()
 _prepare_gate = threading.BoundedSemaphore(2)
-
-# Exact client-prompt fingerprints refused by the CNB AI gateway with
-# HTTP 400/code 11128. Replacements keep the instruction readable; only
-# system/developer/assistant text is scanned. User and tool turns are untouched.
-_FINGERPRINTS = (
-    ('DeepSeek Harness', 'DeepSeek'),
-    ('Tokens prefixed with @ are paths', 'Tokens prefixed with (at) are paths'),
-)
-_SCANNED_ROLES = frozenset(('system', 'developer', 'assistant'))
-_FINGERPRINT_MAX_BYTES = 32 * 1024 * 1024
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -539,71 +528,6 @@ def upstream_alive(base):
         return alive
 
 
-def _neutralize_text(text):
-    total = 0
-    for old, new in _FINGERPRINTS:
-        count = text.count(old)
-        if count:
-            text = text.replace(old, new)
-            total += count
-    return text, total
-
-
-def _scan_text_fields(value):
-    """Rewrite every string stored under a `text` key, at any depth."""
-    total = 0
-    pending = [value]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, dict):
-            for key, child in item.items():
-                if key == 'text' and isinstance(child, str):
-                    text, count = _neutralize_text(child)
-                    if count:
-                        item[key] = text
-                        total += count
-                elif isinstance(child, (dict, list)):
-                    pending.append(child)
-        elif isinstance(item, list):
-            pending.extend(item for item in item if isinstance(item, (dict, list)))
-    return total
-
-
-def message_text_fields(message):
-    """Neutralize the `text` strings a gateway content check can see in one message.
-
-    Covers string content, every `text` field of array content (including
-    thinking blocks and nested parts), and the Android `content[].parts[]`
-    spelling. Tool names, arguments, ids and user/tool turns are not touched.
-    """
-    content = message.get('content')
-    if isinstance(content, str):
-        text, count = _neutralize_text(content)
-        if count:
-            message['content'] = text
-        return count
-    if isinstance(content, (list, dict)):
-        return _scan_text_fields(content)
-    return 0
-
-
-def body_has_fingerprint(body):
-    return any(old.encode('utf-8') in body for old, _ in _FINGERPRINTS)
-
-
-def neutralize_client_fingerprints(doc):
-    """Break exact gateway prompt fingerprints; leave user/tool turns alone."""
-    messages = doc.get('messages') if isinstance(doc, dict) else None
-    if not isinstance(messages, list):
-        return 0
-    total = 0
-    for message in messages:
-        if not isinstance(message, dict) or message.get('role') not in _SCANNED_ROLES:
-            continue
-        total += message_text_fields(message)
-    return total
-
-
 # A body at or below this size is forwarded without any JSON parsing at all, and
 # the bound is derived from what the workspace hop can actually do to it, not
 # guessed. The hop does JSON.parse then JSON.stringify on the body, so the
@@ -625,26 +549,20 @@ _NO_PARSE_BYTES = (GATEWAY_BODY_BYTES - WIRE_MARGIN_BYTES) // 5
 
 
 def prepare_client_body(body, reservation, limit):
-    """Prepare one completion body: fingerprints neutralized, images budgeted.
+    """Prepare one completion body: images budgeted, everything else byte-exact.
 
-    Returns ``(body, neutralized, stats)``. A body with no refused prompt
-    fingerprint and provably under the gateway budget is forwarded byte-exact,
+    Returns ``(body, stats)``. A body provably under the gateway budget is
+    forwarded byte-exact,
     which is not merely an optimization but the correct behaviour: re-encoding an
     image that is not the reason for the request's size costs latency, discards
     the client's encoding, and changes bytes the model has already seen -- which
     defeats prompt-cache reuse for the rest of the conversation.
 
-    Only a body that must be rewritten (a refused fingerprint, or one near enough
-    the cap that image reduction could be required) is parsed, and it is parsed
-    exactly once.
+    Only a body near enough the cap that image reduction could be required is
+    parsed, and it is parsed exactly once.
     """
-    fingerprint = body_has_fingerprint(body)
-    if not fingerprint and len(body) <= _NO_PARSE_BYTES:
-        return body, 0, None
-    # Fingerprint neutralization walks the whole document, so an absurdly large
-    # body is forwarded without it: the gateway's own answer is better than an
-    # out-of-memory in the relay.
-    neutralize = fingerprint and len(body) <= _FINGERPRINT_MAX_BYTES
+    if len(body) <= _NO_PARSE_BYTES:
+        return body, None
     # Codec work inside one request is already serial (reduce_images encodes one
     # image at a time); this gate only bounds how many requests may prepare at
     # once, because each holds a JSON copy plus codec scratch.
@@ -654,17 +572,14 @@ def prepare_client_body(body, reservation, limit):
         reservation.for_repair(len(body))
         try:
             doc = json.loads(body)
-            neutralized = neutralize_client_fingerprints(doc) if neutralize else 0
-            out, stats = reduce_images(doc, body, reservation, limit, mutated=bool(neutralized))
-            return out, neutralized, stats
+            out, stats = reduce_images(doc, body, reservation, limit)
+            return out, stats
         except RequestImageLimit:
             raise
         except (ValueError, UnicodeError, RecursionError):
             # Not JSON, or nested too deeply to walk. A body near the cap cannot
             # be sent to the gateway unmeasured, so say what has to change.
-            if len(body) > _NO_PARSE_BYTES:
-                raise RequestImageLimit('oversized request must be valid JSON before images can be reduced', limit)
-            return body, 0, None
+            raise RequestImageLimit('oversized request must be valid JSON before images can be reduced', limit)
     finally:
         _prepare_gate.release()
 
@@ -1158,7 +1073,7 @@ class Handler(BaseHTTPRequestHandler):
         `/v1/models`, `/v1/messages`, `/v1/messages/count_tokens` and `/usage` are
         cheap and carry the same credential as completions, so they route by the
         same key rather than through one shared upstream. Completion bodies get
-        the admission, fingerprint and image treatment in `_post_completions`;
+        the admission and image treatment in `_post_completions`;
         everything here is forwarded byte-exact.
 
         On the pool route a quota refusal moves to the next chain member exactly
@@ -1434,16 +1349,13 @@ class Handler(BaseHTTPRequestHandler):
         input_bytes = len(body)
         started = time.monotonic()
         try:
-            body, neutralized, stats = prepare_client_body(body, reservation, GATEWAY_BODY_BYTES)
+            body, stats = prepare_client_body(body, reservation, GATEWAY_BODY_BYTES)
         except BodyBufferBusy:
             return (503, _dump({'error': {'message': 'relay request buffers or image processor are busy; retry shortly',
                                           'type': 'relay_busy'}})), base, account_id
         except (BodyBufferLimit, RequestImageLimit) as exc:
             return (413, _dump({'error': {'message': str(exc), 'type': 'invalid_request_error',
                                           'max_body_bytes': exc.limit}})), base, account_id
-        if neutralized:
-            note('neutralized client fingerprint tokens=%d input_bytes=%d output_bytes=%d'
-                 % (neutralized, input_bytes, len(body)))
         if stats and (stats['compressed'] or stats['removed']):
             note('image budget input_bytes=%d output_bytes=%d images=%d compressed=%d omitted=%d ms=%d'
                  % (input_bytes, len(body), stats['images'], stats['compressed'], stats['removed'],

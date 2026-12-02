@@ -441,7 +441,7 @@ def _select_images(images, measured, ceiling):
     return jobs
 
 
-def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, mutated=False):
+def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES):
     """Select once, encode selected images once, serialize the final body once.
 
     Only called for a body that has to change something. A body that fits and
@@ -463,7 +463,7 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, mutated=Fals
     ceiling = min(limit, GATEWAY_BODY_BYTES) - WIRE_MARGIN_BYTES - padding
     images = _image_parts(doc)
     stats = {'images': len(images), 'removed': 0, 'compressed': 0}
-    changed = mutated
+    changed = False
 
     def omit(image, reason='budget'):
         """Swap the image for a text placeholder and update the running measure.

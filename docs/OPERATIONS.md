@@ -135,7 +135,7 @@ curl -sS "https://<该账号当前 business_id>-<注册表 port>.cnb.run/v1/mode
 
 | 响应 | 含义 | 处理 |
 |---|---|---|
-| `400` `11128` | 渠道校验，指纹未被中和 | 确认 vhost 把 `/v1/chat/completions` 指向 `cnb_imgsanitize`；见 [CLIENT-PROMPTS](CLIENT-PROMPTS.md) |
+| `400` `11128` | 渠道校验：客户端提示词未中和 | 本层不改写提示词；确认请求来自 `cnb2dsh`（它负责中和，见其 `docs/CHANNEL.md`） |
 | `400` `11133` | 工具配对不完整 | 中继已尝试修复并重试一次；仍失败说明修复未改变配对，检查客户端历史 |
 | `401 invalid api key`（中继层） | Key 不在注册表 | 见「单账号 401」 |
 | `413` HTML | 有别的 nginx 层加了 `client_max_body_size`（本仓库 vhost 为 `0`） | 找出并去掉那一层的上限 |
@@ -293,7 +293,7 @@ echo | openssl s_client -connect <域名>:443 -servername <域名> 2>/dev/null \
 | `/var/log/nginx/access.log` | 状态码（`302`/`503` 增多即上游异常） |
 | `/var/log/nginx/error.log` | 握手失败、上游连接错误 |
 | `journalctl -u cnb-register` | 每个账号的注册候选与切换结果（带 `account=`） |
-| `journalctl -u cnb-imgsanitize` | 注册表加载、未知 Key 拒绝、指纹中和、图片压缩、配对修复重试 |
+| `journalctl -u cnb-imgsanitize` | 注册表加载、未知 Key 拒绝、图片压缩、配对修复重试 |
 | `/var/log/cnb-ai-watchdog.log` | 逐账号探活、重注册、受控停机 |
 | `/var/lib/cnb-ai-watchdog/` | `fail_count.<id>`、`last_start.<id>`、`last_fakedeath.<id>`、锁 |
 
